@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JARVIS · Metrics Dashboard</title>
+  <style>
+    :root {
+      --cyan: #00e4ff;
+      --green: #00ff88;
+      --amber: #ffb84e;
+      --red: #ff4466;
+      --bg: #050b14;
+      --panel: rgba(0, 228, 255, 0.04);
+      --border: rgba(0, 228, 255, 0.18);
+      --text: #e8f4ff;
+      --dim: #7aa0bc;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: radial-gradient(circle at top, #0a1828 0%, var(--bg) 60%);
+      color: var(--text);
+      font: 13px/1.5 'JetBrains Mono', monospace;
+      min-height: 100vh;
+      padding: 32px 24px;
+    }
+    h1 {
+      font: 700 24px 'Orbitron', sans-serif;
+      letter-spacing: 4px;
+      color: var(--cyan);
+      margin: 0 0 4px;
+      text-shadow: 0 0 12px rgba(0, 228, 255, 0.5);
+    }
+    .sub {
+      color: var(--dim);
+      margin-bottom: 24px;
+      font-size: 12px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      backdrop-filter: blur(8px);
+    }
+    .card .label {
+      color: var(--dim);
+      text-transform: uppercase;
+      font-size: 10px;
+      letter-spacing: 2px;
+      margin-bottom: 6px;
+    }
+    .card .value {
+      color: var(--cyan);
+      font: 700 22px 'Orbitron', sans-serif;
+    }
+    .card .sub-value {
+      color: var(--dim);
+      font-size: 11px;
+      margin-top: 4px;
+    }
+    .pool-bars {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .pool-bar {
+      flex: 1;
+      height: 6px;
+      background: rgba(0, 228, 255, 0.1);
+      border-radius: 3px;
+      overflow: hidden;
+      position: relative;
+    }
+    .pool-bar::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      width: var(--fill, 0%);
+      background: linear-gradient(90deg, var(--cyan), var(--green));
+      transition: width 0.4s ease;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    thead {
+      background: rgba(0, 228, 255, 0.08);
+    }
+    th, td {
+      padding: 10px 14px;
+      text-align: left;
+      border-bottom: 1px solid rgba(0, 228, 255, 0.08);
+      font-size: 12px;
+    }
+    th {
+      color: var(--cyan);
+      font: 700 11px 'Orbitron', sans-serif;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+    }
+    tr:hover td {
+      background: rgba(0, 228, 255, 0.04);
+    }
+    td.route { color: var(--text); font-family: 'JetBrains Mono', monospace; }
+    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    td.error-rate-high { color: var(--red); }
+    td.error-rate-mid { color: var(--amber); }
+    .controls {
+      display: flex;
+      gap: 12px;
+      margin-bottom: 16px;
+      align-items: center;
+    }
+    button {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--cyan);
+      padding: 8px 18px;
+      border-radius: 6px;
+      font: 600 11px 'Orbitron', sans-serif;
+      letter-spacing: 1.5px;
+      cursor: pointer;
+      transition: all 0.2s;
+    }
+    button:hover {
+      background: rgba(0, 228, 255, 0.1);
+      box-shadow: 0 0 12px rgba(0, 228, 255, 0.3);
+    }
+    button.danger {
+      color: var(--red);
+      border-color: rgba(255, 68, 102, 0.3);
+    }
+    button.danger:hover { background: rgba(255, 68, 102, 0.1); }
+    .live-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+      margin-right: 6px;
+      animation: pulse 1.6s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <h1>J · A · R · V · I · S — METRICS</h1>
+  <div class="sub">
+    <span class="live-dot"></span>
+    <span id="live-text">Carregando…</span>
+    · refresh every 3s ·
+    <a href="/">← cockpit</a>
+  </div>
+
+  <div class="controls">
+    <button onclick="reset()">Reset counters</button>
+    <button onclick="toggleAuto()">⏸ Pause</button>
+    <span style="color:var(--dim);font-size:11px">Last update: <span id="last-update">—</span></span>
+  </div>
+
+  <div class="grid" id="summary"></div>
+  <h3 style="font: 700 14px Orbitron; color: var(--cyan); letter-spacing: 3px; margin: 24px 0 12px;">ENDPOINTS</h3>
+  <table>
+    <thead>
+      <tr>
+        <th>Route</th>
+        <th class="num">Hits</th>
+        <th class="num">Errors</th>
+        <th class="num">Error %</th>
+        <th class="num">Avg ms</th>
+        <th class="num">Min ms</th>
+        <th class="num">Max ms</th>
+      </tr>
+    </thead>
+    <tbody id="endpoints-tbody"></tbody>
+  </table>
+
+  <script>
+    let autoRefresh = true;
+    let interval = null;
+
+    function fmt(n) {
+      if (n === undefined || n === null) return '—';
+      if (typeof n !== 'number') return n;
+      if (n > 1000000) return (n / 1000000).toFixed(1) + 'M';
+      if (n > 1000) return (n / 1000).toFixed(1) + 'k';
+      return n.toLocaleString();
+    }
+
+    function fmtUptime(ms) {
+      const s = Math.floor(ms / 1000);
+      if (s < 60) return s + 's';
+      const m = Math.floor(s / 60);
+      if (m < 60) return m + 'm ' + (s % 60) + 's';
+      const h = Math.floor(m / 60);
+      return h + 'h ' + (m % 60) + 'm';
+    }
+
+    async function refresh() {
+      try {
+        const r = await fetch('/api/metrics');
+        const data = await r.json();
+        document.getElementById('live-text').textContent = 'Online';
+        document.getElementById('last-update').textContent = new Date().toLocaleTimeString();
+        renderSummary(data);
+        renderEndpoints(data.endpoints);
+      } catch (e) {
+        document.getElementById('live-text').textContent = 'Offline ✗';
+      }
+    }
+
+    function renderSummary(d) {
+      const total = d.endpoints.reduce((a, e) => a + e.hits, 0);
+      const errors = d.endpoints.reduce((a, e) => a + e.errors, 0);
+      const errPct = total ? +(errors / total * 100).toFixed(2) : 0;
+      const avgMs = total ? Math.round(d.endpoints.reduce((a, e) => a + e.avgMs * e.hits, 0) / total) : 0;
+
+      const cards = [
+        { label: 'Uptime', value: fmtUptime(d.uptime), sub: 'session' },
+        { label: 'Total requests', value: fmt(total), sub: fmt(errors) + ' errors (' + errPct + '%)' },
+        { label: 'Avg latency', value: avgMs + 'ms', sub: 'across all endpoints' },
+        { label: 'Embeddings', value: fmt(d.embeddings.count), sub: 'max ' + fmt(d.embeddings.max) },
+      ];
+      const pools = ['opus', 'sonnet', 'haiku'];
+      const poolHtml = pools.map(p => {
+        const pool = d.pool[p];
+        const fill = pool.target ? Math.round(pool.ready / pool.target * 100) : 0;
+        return '<div class="card"><div class="label">Pool · ' + p + '</div>'
+          + '<div class="value">' + pool.ready + '<span style="color:var(--dim);font-size:14px"> / ' + pool.target + '</span></div>'
+          + '<div class="pool-bars"><div class="pool-bar" style="--fill:' + fill + '%"></div></div>'
+          + '<div class="sub-value">' + pool.spawning + ' spawning</div></div>';
+      }).join('');
+
+      document.getElementById('summary').innerHTML =
+        cards.map(c => '<div class="card"><div class="label">' + c.label + '</div>'
+          + '<div class="value">' + c.value + '</div>'
+          + '<div class="sub-value">' + c.sub + '</div></div>').join('')
+        + poolHtml;
+    }
+
+    function renderEndpoints(endpoints) {
+      const tbody = document.getElementById('endpoints-tbody');
+      tbody.innerHTML = endpoints.map(e => {
+        const cls = e.errorRate > 10 ? 'error-rate-high' : (e.errorRate > 0 ? 'error-rate-mid' : '');
+        return '<tr>'
+          + '<td class="route">' + e.route + '</td>'
+          + '<td class="num">' + fmt(e.hits) + '</td>'
+          + '<td class="num">' + fmt(e.errors) + '</td>'
+          + '<td class="num ' + cls + '">' + e.errorRate + '%</td>'
+          + '<td class="num">' + fmt(e.avgMs) + '</td>'
+          + '<td class="num">' + fmt(e.minMs) + '</td>'
+          + '<td class="num">' + fmt(e.maxMs) + '</td>'
+          + '</tr>';
+      }).join('');
+    }
+
+    async function reset() {
+      if (!confirm('Zerar contadores?')) return;
+      await fetch('/api/metrics/reset', { method: 'POST' });
+      refresh();
+    }
+
+    function toggleAuto() {
+      autoRefresh = !autoRefresh;
+      const btn = event.target;
+      if (autoRefresh) {
+        btn.textContent = '⏸ Pause';
+        interval = setInterval(refresh, 3000);
+      } else {
+        btn.textContent = '▶ Resume';
+        clearInterval(interval);
+      }
+    }
+
+    refresh();
+    interval = setInterval(refresh, 3000);
+  </script>
+</body>
+</html>

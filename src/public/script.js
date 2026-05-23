@@ -1,5 +1,13 @@
 // ========== JARVIS COCKPIT - CLIENT LOGIC ==========
 
+// State store centralizado (jarvis-state.js). Compatível com globals legacy.
+// Para novas features: prefira JarvisState.set / .get / .subscribe.
+// Migração progressiva — globals ainda funcionam para código existente.
+const _State = window.JarvisState || {
+  // Fallback caso jarvis-state.js não tenha carregado.
+  get: () => undefined, set: () => {}, subscribe: () => () => {},
+};
+
 // DOM Elements
 const terminal = document.getElementById('terminal-output');
 const chatInput = document.getElementById('chat-input');
@@ -1223,6 +1231,8 @@ function setAvatarState(state) {
   }
   // Update particle orb
   if (particleOrb) particleOrb.setState(state);
+  // Sync com state store central (pub/sub para HUDs, métricas, etc)
+  _State.set('avatarState', state || 'idle');
 }
 
 // ========== VOICE CAPTURE (MEDIARECORDER + WHISPER) ==========
@@ -1294,6 +1304,10 @@ async function startRealtime() {
   realtimeUserDisabled = false;
   try {
     userGestureReceived = true;
+
+    // Cancela qualquer TTS local pendente — Realtime tem voz própria
+    try { stopAllTTS(); } catch {}
+
     const tokenRes = await fetch('/api/realtime/session', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       // Realtime API only supports: alloy, ash, ballad, coral, echo, sage, shimmer, verse, marin, cedar
@@ -1303,29 +1317,125 @@ async function startRealtime() {
     const sess = await tokenRes.json();
     if (!sess.client_secret?.value) throw new Error(sess.error || 'No ephemeral token');
 
-    const pc = new RTCPeerConnection();
+    // ICE servers públicos para travessia de NAT — em localhost não muda nada,
+    // mas evita "ICE failed" em redes corporativas / mobile hotspot.
+    const pc = new RTCPeerConnection({
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ],
+    });
     realtimePC = pc;
+
+    // Reconexão automática se ICE/DTLS quebrar
+    pc.oniceconnectionstatechange = () => {
+      const st = pc.iceConnectionState;
+      if (st === 'failed' || st === 'disconnected') {
+        console.warn('[JARVIS] ICE state:', st);
+        if (st === 'failed' && !realtimeUserDisabled) {
+          addTerminalLine('[warn] Voz: reconectando...', 'warn-line');
+          stopRealtime();
+          setTimeout(() => { if (!realtimeUserDisabled) startRealtime(); }, 800);
+        }
+      }
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' && !realtimeUserDisabled) {
+        stopRealtime();
+        setTimeout(() => { if (!realtimeUserDisabled) startRealtime(); }, 800);
+      }
+    };
 
     // Remote audio sink
     realtimeAudio = new Audio();
     realtimeAudio.autoplay = true;
-    pc.ontrack = (e) => { realtimeAudio.srcObject = e.streams[0]; setAvatarState('speaking'); };
+    realtimeAudio.volume = 1.0;
+    pc.ontrack = (e) => {
+      realtimeAudio.srcObject = e.streams[0];
+      // garante playback (alguns browsers exigem .play() explícito após gesture)
+      try { realtimeAudio.play().catch(() => {}); } catch {}
+      setAvatarState('speaking');
+    };
 
-    // Mic input
-    realtimeStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    // Mic input com PROCESSAMENTO de áudio do browser:
+    // - echoCancellation: impede que JARVIS ouça a própria voz (feedback loop)
+    // - noiseSuppression: corta ruído ambiente (ventilador, ar condicionado)
+    // - autoGainControl: normaliza volume da fala
+    // SEM isso o VAD do GPT confunde a voz do JARVIS com a sua e corta no meio.
+    realtimeStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        sampleRate: 24000,         // match gpt-realtime native rate
+        channelCount: 1,
+      },
+    });
     realtimeStream.getTracks().forEach(t => pc.addTrack(t, realtimeStream));
 
     // Data channel for events
     const dc = pc.createDataChannel('oai-events');
     realtimeDC = dc;
+
+    dc.addEventListener('open', () => {
+      console.log('[JARVIS] Realtime DC open');
+    });
+    dc.addEventListener('close', () => {
+      console.warn('[JARVIS] Realtime DC closed');
+    });
+    dc.addEventListener('error', (e) => {
+      console.error('[JARVIS] Realtime DC error:', e);
+    });
+
     dc.addEventListener('message', (e) => {
       try {
         const ev = JSON.parse(e.data);
-        if (ev.type === 'input_audio_buffer.speech_started') setAvatarState('listening');
-        // GA: response.audio.done -> response.output_audio.done (mantem Beta como fallback)
-        if (ev.type === 'response.output_audio.done' || ev.type === 'response.audio.done') setAvatarState('idle');
+
+        // === Estado do mic / fala ===
+        if (ev.type === 'input_audio_buffer.speech_started') {
+          setAvatarState('listening');
+          // Interrupção: usuário falou enquanto JARVIS falava → cancela áudio em buffer
+          // Isso é o que torna a conversa NATURAL — interromper como humano.
+        }
+        if (ev.type === 'input_audio_buffer.speech_stopped') {
+          // GPT vai processar — entra em thinking até começar a falar
+          setAvatarState('thinking');
+        }
+
+        // === GPT começou a falar ===
+        if (ev.type === 'response.created' || ev.type === 'response.output_audio.delta' || ev.type === 'response.audio.delta') {
+          if (ev.type !== 'response.output_audio.delta' && ev.type !== 'response.audio.delta') setAvatarState('speaking');
+        }
+
+        // === GPT terminou de falar ===
+        if (ev.type === 'response.done'
+            || ev.type === 'response.output_audio.done'
+            || ev.type === 'response.audio.done') {
+          setAvatarState('idle');
+        }
+
+        // === Interrupção do usuário (mid-speech) ===
+        if (ev.type === 'response.cancelled' || ev.type === 'output_audio_buffer.cleared') {
+          // Para áudio sendo reproduzido localmente também
+          if (realtimeAudio) {
+            try { realtimeAudio.currentTime = realtimeAudio.duration || 0; } catch {}
+          }
+          setAvatarState('idle');
+        }
+
+        // === Erros do servidor Realtime ===
+        if (ev.type === 'error') {
+          console.error('[JARVIS Realtime ERROR]', ev.error || ev);
+          const msg = ev.error?.message || 'erro desconhecido';
+          addTerminalLine('[error] Realtime: ' + msg, 'error-line');
+          // Se for fatal, fecha sessão pra liberar mic
+          if (/(connection|session)/i.test(msg)) {
+            setTimeout(() => { if (realtimeActive) { stopRealtime(); if (!realtimeUserDisabled) startRealtime(); } }, 500);
+          }
+        }
+
+        // === Transcrição do usuário ===
         if (ev.type === 'conversation.item.input_audio_transcription.completed' && ev.transcript) {
-          // Translate user transcript to match the active language toggle
           (async () => {
             try {
               const r = await fetch('/api/translate', {
@@ -1339,15 +1449,19 @@ async function startRealtime() {
             }
           })();
         }
-        // GA: response.audio_transcript.done -> response.output_audio_transcript.done
+
+        // === Transcrição do que GPT disse ===
         if ((ev.type === 'response.output_audio_transcript.done' || ev.type === 'response.audio_transcript.done') && ev.transcript) {
           addTerminalLine(ev.transcript, 'jarvis-line');
         }
-        // Handle function call: GPT-realtime asks us to dispatch to Claude
+
+        // === Function call → dispatch para Claude ===
         if (ev.type === 'response.function_call_arguments.done' && ev.name === 'execute_task') {
           handleRealtimeTask(ev.call_id, ev.arguments);
         }
-      } catch {}
+      } catch (err) {
+        console.warn('[JARVIS] DC message parse error:', err);
+      }
     });
 
     const offer = await pc.createOffer();
@@ -1384,10 +1498,15 @@ async function startRealtime() {
 function stopRealtime() {
   realtimeActive = false;
   realtimeConnecting = false;
+  // Para áudio remoto IMEDIATAMENTE (evita continuar falando após stop)
+  if (realtimeAudio) {
+    try { realtimeAudio.pause(); } catch {}
+    try { realtimeAudio.srcObject = null; } catch {}
+    realtimeAudio = null;
+  }
   try { realtimeDC?.close(); } catch {}
   try { realtimePC?.close(); } catch {}
   try { realtimeStream?.getTracks().forEach(t => t.stop()); } catch {}
-  if (realtimeAudio) { realtimeAudio.srcObject = null; realtimeAudio = null; }
   realtimePC = null; realtimeStream = null; realtimeDC = null;
   const btn = document.getElementById('realtime-btn');
   if (btn) { btn.style.color = ''; btn.style.background = ''; }
@@ -1400,32 +1519,33 @@ function stopRealtime() {
 }
 
 // Dispatch Realtime function call to Claude via existing /api/chat, then feed result back
+// IMPORTANTE: NÃO chamar response.create aqui — o GPT já está em response ativo
+// (foi ele que chamou a function). Só mandamos function_call_output e ele continua.
 async function handleRealtimeTask(callId, argsJson) {
   let request = '';
   try { request = JSON.parse(argsJson).request || ''; } catch {}
   if (!request) return;
 
-  // Send the function result back to Realtime immediately (keeps conversation flowing)
-  if (realtimeDC?.readyState === 'open') {
-    realtimeDC.send(JSON.stringify({
-      type: 'conversation.item.create',
-      item: {
-        type: 'function_call_output',
-        call_id: callId,
-        output: JSON.stringify({ status: 'dispatched', message: 'Claude is executing in background' })
-      }
-    }));
-    realtimeDC.send(JSON.stringify({ type: 'response.create' }));
-  }
+  // 1) Confirmação rápida pro GPT (que está esperando o resultado da function call).
+  // Isso DESBLOQUEIA a fala do GPT — sem isso, ele fica em "thinking" até timeout.
+  rtSend({
+    type: 'conversation.item.create',
+    item: {
+      type: 'function_call_output',
+      call_id: callId,
+      output: JSON.stringify({ status: 'dispatched', note: 'Action started, result will follow' })
+    }
+  });
+  // NÃO mandamos response.create — GPT gera follow-up sozinho com base na function_call_output.
+  // Mandar manualmente causa overlap de respostas.
 
-  // Fire Claude in background via /api/chat (non-blocking)
+  // 2) Fire Claude em background. Quando completar, announceToRealtime injeta o resultado.
   try {
     const r = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ message: request, fromVoice: true, language: currentLang, conclaveEnabled })
     });
-    // Stream & render to terminal; completion announcement comes via SSE notification channel
     const reader = r.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -1444,31 +1564,50 @@ async function handleRealtimeTask(callId, argsJson) {
   }
 }
 
+// Envia evento pelo DataChannel com guard de readyState.
+// Sem isso, mensagens enviadas durante conexão são silenciosamente perdidas.
+function rtSend(payload) {
+  if (!realtimeDC) return false;
+  if (realtimeDC.readyState !== 'open') {
+    console.warn('[JARVIS] rtSend skipped, DC state =', realtimeDC.readyState);
+    return false;
+  }
+  try {
+    realtimeDC.send(JSON.stringify(payload));
+    return true;
+  } catch (e) {
+    console.warn('[JARVIS] rtSend failed:', e.message);
+    return false;
+  }
+}
+
 // When Claude finishes (SSE push), inject completion announcement into Realtime session.
 // The message is ALREADY the final sentence to speak — just tell the model to say it verbatim.
 // Falls back to TTS if Realtime data channel is dead.
 function announceToRealtime(message) {
-  // If Realtime DC is alive, inject the message for GPT to speak
+  // If Realtime DC is alive, inject the message for GPT to speak.
+  // Usa response.create COM instructions override em vez de mensagem system —
+  // mais limpo, evita poluir o histórico da conversa e garante que a fala saia imediatamente.
   if (realtimeActive && realtimeDC?.readyState === 'open') {
-    try {
-      const INSTR = {
-        BR: `Fale exatamente esta frase ao senhor, sem traduzir nem adicionar nada: "${message}"`,
-        ES: `Di exactamente esta frase al señor, sin traducir ni añadir nada: "${message}"`,
-        EN: `Say exactly this sentence to the user, do not translate or add anything: "${message}"`
-      };
-      const instruction = INSTR[currentLang] || INSTR.EN;
-      realtimeDC.send(JSON.stringify({
-        type: 'conversation.item.create',
-        item: { type: 'message', role: 'system', content: [{ type: 'input_text', text: instruction }] }
-      }));
-      realtimeDC.send(JSON.stringify({ type: 'response.create' }));
-      return;
-    } catch (e) {
-      console.warn('[JARVIS] Realtime DC send failed, falling back to TTS:', e.message);
-    }
+    const INSTR = {
+      BR: `Fale ao senhor exatamente esta frase, sem traduzir nem adicionar nada: "${message}"`,
+      ES: `Di al señor exactamente esta frase, sin traducir ni añadir nada: "${message}"`,
+      EN: `Say to the user exactly this sentence, do not translate or add anything: "${message}"`,
+    };
+    const instruction = INSTR[currentLang] || INSTR.EN;
+    const ok = rtSend({
+      type: 'response.create',
+      response: {
+        instructions: instruction,
+        modalities: ['audio', 'text'],
+        max_output_tokens: 200,
+      },
+    });
+    if (ok) return;
+    console.warn('[JARVIS] announceToRealtime: rtSend failed, falling back to TTS');
   }
-  // Fallback: Realtime is supposed to be active but DC is dead — use TTS directly
-  if (userGestureReceived) {
+  // Fallback: Realtime supposedly active mas DC morto — usa TTS local
+  if (userGestureReceived && !realtimeActive) {
     speakResponse(message);
   }
 }
@@ -1714,7 +1853,27 @@ async function transcribeAndSend(audioBlob) {
 let _ttsQueue = Promise.resolve();
 let _currentAudio = null;
 
+// Cancela toda fala em curso/pendente. Usado ao iniciar Realtime, mudar idioma,
+// ou quando o usuário interrompe.
+function stopAllTTS() {
+  try {
+    if (_currentAudio) {
+      _currentAudio.pause();
+      try { _currentAudio.src = ''; } catch {}
+      _currentAudio = null;
+    }
+  } catch {}
+  // Reinicia a fila para que próximas chamadas comecem do zero
+  _ttsQueue = Promise.resolve();
+  setAvatarState('idle');
+}
+
 function speakResponse(text) {
+  // GUARD CRÍTICO: se Realtime está ativo OU conectando, ele tem voz própria.
+  // Falar via TTS local em paralelo causa duplicação e travamento.
+  if (realtimeActive || realtimeConnecting) {
+    return Promise.resolve();
+  }
   // Enqueue — each call waits for the previous to finish before starting
   _ttsQueue = _ttsQueue.then(() => _ttsPlay(text)).catch(() => _ttsPlay(text));
   return _ttsQueue;

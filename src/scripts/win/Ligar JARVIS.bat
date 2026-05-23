@@ -149,7 +149,7 @@ echo.
 
 start "" cmd /c "timeout /t 3 /nobreak >nul && start http://localhost:3000"
 
-node server.js
+node start.cjs
 
 echo.
 color 0E

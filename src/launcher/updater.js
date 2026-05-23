@@ -1,6 +1,6 @@
-// FELIPE Auto-Updater
+// JARVIS Auto-Updater
 // Checks GitHub for new versions and applies updates
-// Read-only token with access to only the FELIPE repo
+// Token lido de env var GITHUB_UPDATE_TOKEN (ou .env do JARVIS)
 
 const https = require('https');
 const fs = require('fs');
@@ -8,11 +8,24 @@ const path = require('path');
 const os = require('os');
 const AdmZip = require('adm-zip');
 
-// ── CONFIG ──
-const REPO_OWNER = 'gaahzx';
-const REPO_NAME = 'felipe-updates';
-const REPO_BRANCH = 'main';
-const GITHUB_TOKEN = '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';
+function loadEnvFromJarvisDir(jarvisDir) {
+  try {
+    const envPath = path.join(jarvisDir, '.env');
+    if (!fs.existsSync(envPath)) return;
+    const content = fs.readFileSync(envPath, 'utf8');
+    for (const line of content.split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+      if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+  } catch {}
+}
+
+const REPO_OWNER = process.env.GITHUB_UPDATE_REPO_OWNER || 'gaahzx';
+const REPO_NAME = process.env.GITHUB_UPDATE_REPO_NAME || 'felipe-updates';
+const REPO_BRANCH = process.env.GITHUB_UPDATE_REPO_BRANCH || 'main';
+function getGithubToken() {
+  return process.env.GITHUB_UPDATE_TOKEN || process.env.GITHUB_TOKEN || '';
+}
 
 // ── PROTECTED PATHS (nunca sobrescritos no update) ──
 // Autenticacao do Claude fica em %USERPROFILE%\.claude\ (fora daqui, sempre segura)
@@ -40,7 +53,7 @@ function githubRequest(urlPath, options = {}) {
       headers: {
         'User-Agent': 'FELIPE-Launcher',
         'Accept': 'application/vnd.github.v3+json',
-        'Authorization': `Bearer ${GITHUB_TOKEN}`,
+        'Authorization': `Bearer ${getGithubToken()}`,
         ...options.headers,
       },
     };
@@ -73,9 +86,13 @@ function compareVersions(a, b) {
 }
 
 async function checkForUpdate(jarvisDir) {
-  // Verifica se token foi configurado
-  if (GITHUB_TOKEN.includes('__GITHUB_TOKEN__') || REPO_OWNER.includes('__')) {
-    return { hasUpdate: false, error: 'Updater não configurado' };
+  loadEnvFromJarvisDir(jarvisDir);
+  const token = getGithubToken();
+  if (!token) {
+    return { hasUpdate: false, error: 'GITHUB_UPDATE_TOKEN não configurado (.env)' };
+  }
+  if (REPO_OWNER.includes('__') || REPO_NAME.includes('__')) {
+    return { hasUpdate: false, error: 'Updater não configurado (repo placeholder)' };
   }
 
   try {
@@ -143,7 +160,7 @@ function downloadZipball() {
       `/repos/${REPO_OWNER}/${REPO_NAME}/zipball/${REPO_BRANCH}`,
       {
         'User-Agent': 'FELIPE-Launcher',
-        'Authorization': `Bearer ${GITHUB_TOKEN}`,
+        'Authorization': `Bearer ${getGithubToken()}`,
       }
     );
   });

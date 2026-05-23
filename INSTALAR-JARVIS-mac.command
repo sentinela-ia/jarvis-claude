@@ -139,7 +139,9 @@ say "Instalando pacotes Python (sem pywin32/wmi — sao Windows-only)..."
 # pywin32 e wmi NAO existem no Mac. pyautogui no Mac precisa de permissao de
 # Acessibilidade, mas instala. Resto e' multi-plataforma.
 "$PYCMD" -m pip install --upgrade pip --disable-pip-version-check -q --timeout 30 >>"$LOGF" 2>&1
-"$PYCMD" -m pip install --user pyautogui mss Pillow openpyxl psutil pyobjc-core pyobjc-framework-Quartz \
+"$PYCMD" -m pip install --user pyautogui mss Pillow openpyxl psutil pyperclip \
+  pyobjc-core pyobjc-framework-Cocoa pyobjc-framework-Quartz pyobjc-framework-ApplicationServices \
+  websockets \
   --disable-pip-version-check --no-warn-script-location -q --timeout 60 >>"$LOGF" 2>&1 || \
   warn "Alguns pacotes Python falharam (nao critico — JARVIS roda mesmo assim)"
 ok "Python ($("$PYCMD" --version 2>&1))"

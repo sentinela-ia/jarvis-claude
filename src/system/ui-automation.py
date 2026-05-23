@@ -4,9 +4,9 @@
 Accepts a JSON batch of actions via stdin and executes them sequentially.
 
 Windows: pyautogui + Win32 (ctypes) + uiautomation library.
-macOS:   pyautogui + AppleScript (osascript) + System Events. UIA-level deep
-         inspection (uia_get_text / uia_tree) requires the macOS Accessibility
-         API and is not implemented yet — returns 'limited_on_macos'.
+macOS:   pyautogui + AppleScript (osascript) + AXUIElement (Accessibility API)
+         via _ax_macos helper for deep UI inspection. Requires the host process
+         to have "Acessibilidade" permission granted in System Settings.
 
 Usage:
     echo '{"actions":[{"type":"shell","command":"open -a TextEdit"}]}' | python ui-automation.py
@@ -33,6 +33,22 @@ MOD_KEY = 'command' if IS_MAC else 'ctrl'
 _pyautogui = None
 _pyperclip = None
 _uia = None
+_ax_mac = None
+
+
+def get_ax_mac():
+    """macOS Accessibility API helper. Returns None if unavailable."""
+    global _ax_mac
+    if _ax_mac is None:
+        if not IS_MAC:
+            return None
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import _ax_macos as ax
+            _ax_mac = ax
+        except Exception:
+            _ax_mac = False
+    return _ax_mac if _ax_mac else None
 
 
 def get_pyautogui():
@@ -403,9 +419,54 @@ def action_screenshot(act):
 # UIAutomation (deep widget inspection) — Windows only
 # ---------------------------------------------------------------------------
 
+def _ax_mac_locate(act, require_name=False):
+    """Resolve (ax module, app element root or window) given act['window'] + name/control_type.
+
+    Returns tuple (ax, root, error_dict_or_None). On error, ax/root are None.
+    """
+    ax = get_ax_mac()
+    if ax is None:
+        return None, None, {"ok": False, "error": "ax_unavailable",
+                             "hint": "pyobjc / ApplicationServices não disponível. Instale: pip install pyobjc-framework-ApplicationServices"}
+    if not ax.is_available():
+        return None, None, {"ok": False, "error": "ax_import_failed"}
+    if not ax.is_trusted():
+        # tenta solicitar — apenas mostra prompt na primeira vez
+        try:
+            ax.request_trust()
+        except Exception:
+            pass
+        return None, None, {"ok": False, "error": "ax_not_trusted",
+                             "hint": "Conceda permissão de Acessibilidade ao processo host em Ajustes > Privacidade > Acessibilidade"}
+
+    win_title = (act.get("window") or "").strip()
+    name = (act.get("name") or "").strip()
+    if require_name and not name:
+        return None, None, {"ok": False, "error": "missing 'name'"}
+
+    pid = None
+    if win_title:
+        pid = ax.get_pid_by_app_name(win_title)
+        if not pid:
+            return None, None, {"ok": False, "error": f"app '{win_title}' not running"}
+    else:
+        # tenta foreground app via osascript
+        try:
+            fg_name = _osascript('tell application "System Events" to name of first process whose frontmost is true')
+            if fg_name:
+                pid = ax.get_pid_by_app_name(fg_name)
+        except Exception:
+            pass
+        if not pid:
+            return None, None, {"ok": False, "error": "no foreground app detected (provide 'window')"}
+
+    root = ax.find_window(pid, win_title) or ax.app_element(pid)
+    return ax, root, None
+
+
 def _uia_unsupported_mac():
     return {"ok": False, "error": "limited_on_macos",
-            "hint": "UIAutomation deep inspection requires macOS Accessibility API (AXUIElement). Use action_app_focus/action_click for basic automation."}
+            "hint": "Install pyobjc-framework-ApplicationServices and grant Accessibility permission to enable AXUIElement-based automation."}
 
 
 def _uia_find_window(title):
@@ -455,9 +516,31 @@ def _uia_find_element(window, act):
 
 def action_uia_click(act):
     if IS_MAC:
-        # Fallback Mac: usar app_focus + coordenadas se fornecidas
+        # Tenta AXUIElement primeiro
+        ax, root, err = _ax_mac_locate(act, require_name=False)
+        if err is None and root is not None:
+            name = (act.get("name") or "").strip()
+            ctype = act.get("control_type", "")
+            elem = ax.find_element(root, name=name, control_type=ctype) if name else root
+            if elem is None:
+                # fallback para coordenadas se fornecidas
+                if act.get("x") is not None and act.get("y") is not None:
+                    return action_click(act)
+                return {"ok": False, "error": f"AX element '{name}' not found in '{act.get('window','')}'"}
+            if ax.press(elem):
+                return {"ok": True, "detail": f"AXPress '{name}' in '{act.get('window','')}'"}
+            # AXPress falhou — tenta click via coord
+            center = ax.click_center(elem)
+            if center:
+                pag = get_pyautogui()
+                pag.click(int(center[0]), int(center[1]))
+                return {"ok": True, "detail": f"clicked '{name}' at {center} via AX coord"}
+            return {"ok": False, "error": "AXPress failed and no rect available"}
+        # AX indisponível — fallback coord se possível
         if act.get("x") is not None and act.get("y") is not None:
             return action_click(act)
+        if err:
+            return err
         return _uia_unsupported_mac()
     win_title = act.get("window", "")
     name = act.get("name", "")
@@ -486,6 +569,34 @@ def action_uia_click(act):
 
 def action_uia_set_value(act):
     if IS_MAC:
+        ax, root, err = _ax_mac_locate(act, require_name=True)
+        if err is None and root is not None:
+            name = act.get("name", "")
+            value = act.get("value", "")
+            ctype = act.get("control_type", "TextField")
+            elem = ax.find_element(root, name=name, control_type=ctype)
+            if elem is None:
+                # tenta sem control_type
+                elem = ax.find_element(root, name=name)
+            if elem is None:
+                return {"ok": False, "error": f"AX element '{name}' not found"}
+            if ax.set_value(elem, value):
+                return {"ok": True, "detail": f"set AXValue '{name}' = '{value[:50]}'"}
+            # fallback: click + paste
+            center = ax.click_center(elem)
+            if center:
+                pag = get_pyautogui()
+                pag.click(int(center[0]), int(center[1]))
+                time.sleep(0.1)
+                pag.hotkey(MOD_KEY, "a")
+                time.sleep(0.05)
+                clip = get_pyperclip()
+                clip.copy(value)
+                pag.hotkey(MOD_KEY, "v")
+                return {"ok": True, "detail": f"set '{name}' = '{value[:50]}' (paste fallback)"}
+            return {"ok": False, "error": "set_value: AXValue set failed and no rect"}
+        if err:
+            return err
         return _uia_unsupported_mac()
     win_title = act.get("window", "")
     name = act.get("name", "")
@@ -521,6 +632,20 @@ def action_uia_set_value(act):
 
 def action_uia_get_text(act):
     if IS_MAC:
+        ax, root, err = _ax_mac_locate(act, require_name=False)
+        if err is None and root is not None:
+            name = (act.get("name") or "").strip()
+            ctype = act.get("control_type", "")
+            if name:
+                elem = ax.find_element(root, name=name, control_type=ctype)
+                if elem is None:
+                    return {"ok": False, "error": f"AX element '{name}' not found"}
+            else:
+                elem = root
+            txt = ax.get_value(elem)
+            return {"ok": True, "detail": (txt or "")[:2000]}
+        if err:
+            return err
         return _uia_unsupported_mac()
     win_title = act.get("window", "")
     name = act.get("name", "")
@@ -559,6 +684,13 @@ def action_uia_get_text(act):
 
 def action_uia_tree(act):
     if IS_MAC:
+        ax, root, err = _ax_mac_locate(act, require_name=False)
+        if err is None and root is not None:
+            depth = int(act.get("depth", 3))
+            tree = ax.tree(root, max_depth=depth, max_nodes=600)
+            return {"ok": True, "detail": tree}
+        if err:
+            return err
         return _uia_unsupported_mac()
     win_title = act.get("window", "")
     max_depth = act.get("depth", 3)

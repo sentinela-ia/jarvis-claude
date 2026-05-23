@@ -23,16 +23,40 @@ process.on('unhandledRejection', (reason) => {
   console.error('[JARVIS] UNHANDLED REJECTION:', reason);
 });
 
+// Filtrar warnings que vêm de dependências (não podemos corrigir no fonte) —
+// mostra apenas warnings DO NOSSO CÓDIGO.
+process.on('warning', (w) => {
+  // DEP0040 (punycode): vem de whatwg-url usado pela OpenAI SDK / undici.
+  //   Será removido quando upgradearmos para uma versão que use a impl nativa.
+  if (w.code === 'DEP0040') return;
+  // Mostra os outros normalmente
+  console.warn(`(node:${process.pid}) [${w.code || 'WARN'}] ${w.name}: ${w.message}`);
+});
+
 const app = express();
 const PORT = process.env.PORT || 3000;
 const JARVIS_DIR = __dirname;
 const PROJECTS_DIR = path.join(JARVIS_DIR, 'Documents and Projects');
 const SYSTEM_DIR = path.join(JARVIS_DIR, 'system');
-const MEMORY_FILE = path.join(SYSTEM_DIR, 'JARVIS-MEMORY.md');
-const HISTORY_FILE = path.join(SYSTEM_DIR, 'JARVIS-HISTORY.json');
-const EMBEDDINGS_FILE = path.join(SYSTEM_DIR, 'memory-embeddings.json');
+
+// Multi-user: namespace para memory/history/embeddings.
+// Default "default" → arquivos padrão (compat com versões anteriores).
+// Defina JARVIS_USER=felipe (ou qualquer slug) para rodar instâncias paralelas.
+const JARVIS_USER = (process.env.JARVIS_USER || 'default').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+const USER_SUFFIX = JARVIS_USER === 'default' ? '' : `.${JARVIS_USER}`;
+const MEMORY_FILE = path.join(SYSTEM_DIR, `JARVIS-MEMORY${USER_SUFFIX}.md`);
+const HISTORY_FILE = path.join(SYSTEM_DIR, `JARVIS-HISTORY${USER_SUFFIX}.json`);
+const EMBEDDINGS_FILE = path.join(SYSTEM_DIR, `memory-embeddings${USER_SUFFIX}.json`);
+console.log(`[JARVIS] User namespace: ${JARVIS_USER}${USER_SUFFIX ? ` (files: ${path.basename(MEMORY_FILE)}, ${path.basename(HISTORY_FILE)})` : ' (default files)'}`);
 const MAX_HISTORY = 20;
 const MAX_EMBEDDINGS = 2000;
+
+// Auto-sync: gera notas no vault Obsidian após deliveries significativas.
+// Default ON. Pode desativar via .env: OBSIDIAN_AUTOSYNC=false
+const OBSIDIAN_AUTOSYNC_ENABLED = (process.env.OBSIDIAN_AUTOSYNC || 'true').toLowerCase() !== 'false';
+// Memory Gates: usa GPT-mini para auditar se uma memória vale a pena persistir.
+// Default ON quando OpenAI configurado. Desativar com MEMORY_GATES=false
+const MEMORY_GATES_ENABLED = (process.env.MEMORY_GATES || 'true').toLowerCase() !== 'false';
 
 const openai = process.env.OPENAI_API_KEY
   ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY })
@@ -211,18 +235,130 @@ const WIN_APP_TO_MAC = {
   'chrome': 'Google Chrome', 'firefox': 'Firefox', 'edge': 'Microsoft Edge',
 };
 
-// Retorna a string de comando shell para abrir URL/path/file (NAO app por nome).
+// Cache do browser default no Mac (descobre 1x e reusa).
+let _macDefaultBrowser = null;
+function getMacDefaultBrowser() {
+  if (_macDefaultBrowser !== null) return _macDefaultBrowser;
+  if (!IS_MAC) { _macDefaultBrowser = ''; return ''; }
+  try {
+    const out = execSync(
+      `defaults read com.apple.LaunchServices/com.apple.launchservices.secure LSHandlers 2>/dev/null | awk '/LSHandlerURLScheme = https/{found=1} found && /LSHandlerRoleAll/{print $3; exit}'`,
+      { encoding: 'utf8', timeout: 1000 }
+    ).trim().replace(/[";]/g, '');
+    const map = {
+      'com.google.chrome': 'Google Chrome',
+      'com.brave.browser': 'Brave Browser',
+      'com.microsoft.edgemac': 'Microsoft Edge',
+      'org.mozilla.firefox': 'Firefox',
+      'company.thebrowser.browser': 'Arc',
+      'com.apple.safari': 'Safari',
+    };
+    _macDefaultBrowser = map[out] || '';
+  } catch { _macDefaultBrowser = ''; }
+  return _macDefaultBrowser;
+}
+
+// Retorna a string de comando shell para abrir URL/path/file.
+// No Mac: `open -a "<Browser>" URL` traz o browser para frente (foreground).
+// `open URL` sozinho abre em background — usuário pode não notar.
 function shellOpen(target) {
-  if (IS_MAC)   return `open ${JSON.stringify(target)}`;
-  if (IS_WIN)   return `start "" "${target}"`;
+  if (IS_MAC) {
+    // URLs/web → forçar browser pra frente
+    const isUrl = /^https?:\/\//i.test(target);
+    if (isUrl) {
+      const browser = getMacDefaultBrowser();
+      if (browser) return `open -a ${JSON.stringify(browser)} ${JSON.stringify(target)}`;
+    }
+    return `open ${JSON.stringify(target)}`;
+  }
+  if (IS_WIN) return `start "" "${target}"`;
   return `xdg-open ${JSON.stringify(target)}`;
 }
 
+// ─── Mac app scanner ──────────────────────────────────────────────────
+// Indexa todos os apps instalados em /Applications, ~/Applications, e
+// /System/Applications. Permite "abre Windsurf" funcionar sem mapping manual.
+let _macAppIndex = null;
+function getMacAppIndex() {
+  if (_macAppIndex !== null) return _macAppIndex;
+  if (!IS_MAC) { _macAppIndex = []; return _macAppIndex; }
+  const dirs = [
+    '/Applications',
+    path.join(os.homedir(), 'Applications'),
+    '/System/Applications',
+    '/System/Applications/Utilities',
+  ];
+  const apps = [];
+  for (const d of dirs) {
+    try {
+      if (!fs.existsSync(d)) continue;
+      for (const entry of fs.readdirSync(d)) {
+        if (!entry.endsWith('.app')) continue;
+        const name = entry.replace(/\.app$/, '');
+        apps.push({
+          name,
+          lower: name.toLowerCase(),
+          path: path.join(d, entry),
+        });
+        // Recursão 1 nível pra subpastas (ex: /Applications/Utilities/)
+        const sub = path.join(d, entry);
+        try {
+          const stat = fs.statSync(sub);
+          if (!stat.isDirectory()) continue;
+        } catch {}
+      }
+      // Olha 1 nível de subpastas (ex: Utilities, Adobe)
+      for (const entry of fs.readdirSync(d)) {
+        const full = path.join(d, entry);
+        try {
+          if (entry.endsWith('.app')) continue;
+          if (!fs.statSync(full).isDirectory()) continue;
+          for (const sub of fs.readdirSync(full)) {
+            if (!sub.endsWith('.app')) continue;
+            const name = sub.replace(/\.app$/, '');
+            apps.push({ name, lower: name.toLowerCase(), path: path.join(full, sub) });
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+  _macAppIndex = apps;
+  console.log(`[JARVIS] Mac app index: ${apps.length} apps detectados`);
+  return apps;
+}
+
+// Encontra app instalado por nome (case-insensitive, partial match).
+// Retorna o nome canônico (ex: "Windsurf", "Visual Studio Code") ou null.
+function findMacApp(query) {
+  if (!IS_MAC || !query) return null;
+  const apps = getMacAppIndex();
+  const q = query.toLowerCase().trim().replace(/\.app$/i, '');
+  // 1. Match exato pelo nome lowercase
+  let m = apps.find(a => a.lower === q);
+  if (m) return m.name;
+  // 2. Match exato após normalizar separadores ("vs code" → "visual studio code")
+  const qNorm = q.replace(/\s+/g, ' ');
+  m = apps.find(a => a.lower.replace(/\s+/g, ' ') === qNorm);
+  if (m) return m.name;
+  // 3. Prefix match (mais natural pra usuário)
+  m = apps.find(a => a.lower.startsWith(q));
+  if (m) return m.name;
+  // 4. Substring match (ex: "windsurf" → "Windsurf", "code" → "Visual Studio Code")
+  m = apps.find(a => a.lower.includes(q));
+  if (m) return m.name;
+  return null;
+}
+
 // Retorna a string de comando shell para abrir um APP por NOME.
-// winAppName ex: 'excel', 'notepad', 'obs64' (sem path, sem extensao)
+// winAppName ex: 'excel', 'notepad', 'obs64', 'windsurf' (sem path, sem extensao)
 function shellOpenApp(winAppName) {
   if (IS_MAC) {
-    const macApp = WIN_APP_TO_MAC[winAppName.toLowerCase()] || winAppName;
+    // 1. Tabela Win→Mac (mantém apps Microsoft Office traduzidos)
+    let macApp = WIN_APP_TO_MAC[winAppName.toLowerCase()];
+    // 2. Scanner de apps instalados (Windsurf, Cursor, Notion, etc)
+    if (!macApp) macApp = findMacApp(winAppName);
+    // 3. Fallback: usa o nome cru (deixa o `open -a` resolver pelo LaunchServices)
+    if (!macApp) macApp = winAppName;
     return `open -a ${JSON.stringify(macApp)}`;
   }
   if (IS_WIN) return `start "" "${winAppName}"`;
@@ -315,7 +451,7 @@ async function checkClaudeCliAuth() {
       const proc = spawn(CLAUDE_CMD, [
         '--print', '--output-format', 'text',
         '--dangerously-skip-permissions'
-      ], { shell: true, cwd: JARVIS_DIR });
+      ], { cwd: JARVIS_DIR });
 
       let stdout = '';
       let stderr = '';
@@ -411,7 +547,7 @@ class WarmPool {
       '--print', '--output-format', 'text',
       '--model', this.model,
       '--dangerously-skip-permissions'
-    ], { shell: true, cwd: JARVIS_DIR });
+    ], { cwd: JARVIS_DIR });
     proc._warmSince = Date.now();
     proc._model = this.model;
     // Log stderr errors — filter expected warm-pool warnings
@@ -509,7 +645,7 @@ setInterval(() => {
   if (claudeCliAvailable) return; // already healthy
   try {
     const testProc = require('child_process').spawnSync(CLAUDE_CMD, ['--version'], {
-      shell: true, timeout: 10000, encoding: 'utf-8'
+      timeout: 10000, encoding: 'utf-8'
     });
     if (testProc.status === 0 && testProc.stdout && testProc.stdout.trim().length > 0) {
       console.log('[JARVIS] ✅ Pool auto-recovery: Claude CLI is back — re-enabling pools');
@@ -645,6 +781,35 @@ async function compactMemoryIfNeeded() {
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
+
+// ═══════════════════════════════════════════════
+// METRICS — per-endpoint latency, errors, hits
+// ═══════════════════════════════════════════════
+const _endpointMetrics = new Map();
+function recordEndpoint(routeKey, durationMs, ok) {
+  let m = _endpointMetrics.get(routeKey);
+  if (!m) {
+    m = { hits: 0, errors: 0, totalMs: 0, minMs: Infinity, maxMs: 0, lastTs: null };
+    _endpointMetrics.set(routeKey, m);
+  }
+  m.hits++;
+  if (!ok) m.errors++;
+  m.totalMs += durationMs;
+  m.minMs = Math.min(m.minMs, durationMs);
+  m.maxMs = Math.max(m.maxMs, durationMs);
+  m.lastTs = new Date().toISOString();
+}
+
+app.use((req, res, next) => {
+  // Não rastrear assets estáticos
+  if (!req.path.startsWith('/api/')) return next();
+  const start = Date.now();
+  const routeKey = req.method + ' ' + (req.path.length > 80 ? req.path.slice(0, 80) + '…' : req.path);
+  res.on('finish', () => {
+    recordEndpoint(routeKey, Date.now() - start, res.statusCode < 400);
+  });
+  next();
+});
 
 // ========== CHROME DETECTION (OPT-2: cached) ==========
 let _cachedChromePath = undefined; // undefined = not checked yet, null = not found
@@ -782,10 +947,59 @@ function chunkText(text, maxChunk = 800) {
   return chunks;
 }
 
+// Memory Gate: filtra memórias antes de persistir. Returns true se vale a pena.
+// Heurística rápida (sem custo) + opcional GPT-mini para casos ambíguos.
+async function passesMemoryGate(userMsg, jarvisReply, category) {
+  // Trivial bypass: respostas muito curtas raramente trazem conhecimento
+  if (jarvisReply.length < 80) return false;
+
+  // Eco trivial: usuário e jarvis dizendo a mesma coisa
+  if (userMsg.length < 20 && jarvisReply.length < 100) return false;
+
+  // Erros / desistência
+  if (/^(erro|error|desculp|sorry|não consegui|i couldn|failed)/i.test(jarvisReply.trim())) return false;
+
+  // Importância óbvia → passa sem auditoria
+  if (['decision', 'preference', 'skill', 'project'].includes(category)) return true;
+
+  // Triggers explícitos do usuário
+  if (/\b(salv[ae]|anot[ae]|lembr[ae]|memoriz[ae])\b/i.test(userMsg)) return true;
+
+  // Gate desabilitado ou sem OpenAI → comporta-se como antes (sempre persiste)
+  if (!MEMORY_GATES_ENABLED || !openai) return true;
+
+  // Casos ambíguos: GPT-mini decide com 1 token (sim/não)
+  // Custo: ~$0.00001 por gate. Vale para evitar 1000s de memórias inúteis.
+  try {
+    const r = await rateLimitedOpenAI(() => openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [{
+        role: 'user',
+        content: `Esta troca user→assistente contém conhecimento valioso e duradouro (preferência, decisão, fato útil, padrão) que valha a pena lembrar em sessões futuras?
+
+USER: ${userMsg.slice(0, 300)}
+ASSISTANT: ${jarvisReply.slice(0, 600)}
+
+Responda APENAS com "yes" ou "no".`,
+      }],
+      max_tokens: 3,
+      temperature: 0,
+    }));
+    const verdict = (r.choices[0]?.message?.content || '').toLowerCase().trim();
+    return verdict.startsWith('y') || verdict.includes('sim');
+  } catch {
+    return true; // erro no gate → permissive
+  }
+}
+
 async function storeMemory(userMsg, jarvisReply) {
   try {
     if (!openai) return;
     const category = categorizeMemory(userMsg, jarvisReply);
+
+    // Memory Gate — descarta memórias triviais
+    if (!(await passesMemoryGate(userMsg, jarvisReply, category))) return;
+
     const fullText = `User: ${userMsg}\nJARVIS: ${jarvisReply}`;
     const chunks = chunkText(fullText);
 
@@ -815,8 +1029,100 @@ async function storeMemory(userMsg, jarvisReply) {
     } else {
       saveEmbeddings(entries);
     }
+
+    // Auto-sync to Obsidian vault: para deliveries significativas, persiste o
+    // aprendizado como nota markdown linkável. Não-bloqueante.
+    if (shouldAutoSyncToVault(userMsg, jarvisReply, category)) {
+      autoSyncToVault(userMsg, jarvisReply, category).catch(() => {});
+    }
   } catch (e) {
     console.error('[JARVIS] Memory store error:', e.message);
+  }
+}
+
+// Decide se a troca user→jarvis vale uma nota no vault.
+// Conservative: evita poluir vault com chat casual.
+function shouldAutoSyncToVault(userMsg, jarvisReply, category) {
+  if (!OBSIDIAN_AUTOSYNC_ENABLED) return false;
+  if (!jarvisReply || jarvisReply.length < 400) return false;
+  // Trigger explícito do usuário
+  if (/\b(salv[ae]|anot[ae]|lembr[ae]|memoriz[ae]|registr[ae]|grav[ae])\b/i.test(userMsg)) return true;
+  // Categorias estratégicas
+  if (['decision', 'preference', 'skill', 'project'].includes(category)) return true;
+  return false;
+}
+
+// Vault auto-sync: usa GPT-4o-mini para extrair {title, folder, key_insights}
+// e grava em obsidian/Aprendizados/.
+async function autoSyncToVault(userMsg, jarvisReply, category) {
+  try {
+    if (!openai) return;
+    if (!fs.existsSync(OBSIDIAN_VAULT)) return;
+
+    const summaryPrompt = `Você está documentando uma troca entre o usuário e o JARVIS para um vault Obsidian de conhecimento. Extraia o aprendizado essencial.
+
+USER: ${userMsg.slice(0, 800)}
+JARVIS: ${jarvisReply.slice(0, 2500)}
+
+Retorne APENAS um JSON válido com:
+{
+  "title": "Título curto e claro (máx 60 chars, sem aspas, sem barra /)",
+  "should_save": true|false (false se for chat trivial ou redundante),
+  "tags": ["tag1", "tag2"] (kebab-case, máx 5),
+  "summary": "Resumo de 1-2 parágrafos do aprendizado",
+  "key_points": ["ponto 1", "ponto 2", "ponto 3"]
+}`;
+
+    const r = await rateLimitedOpenAI(() => openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: [{ role: 'user', content: summaryPrompt }],
+      response_format: { type: 'json_object' },
+      temperature: 0.3,
+      max_tokens: 500,
+    }));
+
+    const parsed = JSON.parse(r.choices[0].message.content);
+    if (!parsed.should_save) return;
+
+    const title = String(parsed.title || 'Aprendizado').replace(/[\\/:"*?<>|]/g, '').slice(0, 60).trim();
+    if (!title) return;
+
+    const tags = Array.isArray(parsed.tags) ? parsed.tags.slice(0, 5) : [];
+    const tagLine = tags.length ? `\ntags: [${tags.map(t => `"${t}"`).join(', ')}]` : '';
+    const date = new Date().toISOString();
+
+    const noteBody = `---
+created: ${date}
+category: ${category}
+auto_synced: true${tagLine}
+---
+
+# ${title}
+
+${parsed.summary || ''}
+
+## Pontos-chave
+${(parsed.key_points || []).map(p => `- ${p}`).join('\n')}
+
+## Contexto original
+> **User:** ${userMsg.slice(0, 300).replace(/\n/g, ' ')}
+> **JARVIS:** ${jarvisReply.slice(0, 500).replace(/\n/g, ' ')}…
+`;
+
+    const folder = path.join(OBSIDIAN_VAULT, 'Aprendizados');
+    fs.mkdirSync(folder, { recursive: true });
+
+    // dedupe: se já existe nota com mesmo título, sufixar com data
+    let filename = `${title}.md`;
+    let filePath = path.join(folder, filename);
+    if (fs.existsSync(filePath)) {
+      filename = `${title} (${date.slice(0, 10)}).md`;
+      filePath = path.join(folder, filename);
+    }
+    fs.writeFileSync(filePath, noteBody, 'utf8');
+    console.log(`[JARVIS] auto-sync vault: ${filename}`);
+  } catch (e) {
+    console.error('[JARVIS] auto-sync vault error:', e.message);
   }
 }
 
@@ -829,6 +1135,7 @@ async function findRelevantMemories(query, topK = 5) {
     ]);
     if (!queryEmb) return '';
     const entries = loadEmbeddings();
+    if (!entries.length) return '';
     const now = Date.now();
 
     const scored = entries.map(e => {
@@ -836,16 +1143,23 @@ async function findRelevantMemories(query, topK = 5) {
       // Boost recent entries (decay over 30 days)
       const age = (now - new Date(e.ts).getTime()) / (1000 * 60 * 60 * 24);
       const recencyBoost = Math.max(0, 0.1 * (1 - age / 30));
-      // Boost important categories
-      const categoryBoost = ['preference', 'decision'].includes(e.category) ? 0.05 : 0;
-      return { ...e, score: similarity + recencyBoost + categoryBoost };
+      // Boost important categories (decision/preference) and "self-knowledge" (vault sources)
+      const importantCats = ['preference', 'decision', 'skill', 'agent', 'workflow'];
+      const categoryBoost = importantCats.includes(e.category) ? 0.05 : 0;
+      // Vault-sourced content (about JARVIS itself) gets small boost
+      const sourceBoost = e.source ? 0.03 : 0;
+      return { ...e, score: similarity + recencyBoost + categoryBoost + sourceBoost };
     })
       .sort((a, b) => b.score - a.score)
-      .filter(e => e.score > 0.68)
+      .filter(e => e.score > 0.6) // slightly more permissive — vault is dense
       .slice(0, topK);
 
     if (scored.length === 0) return '';
-    return scored.map(e => `[${e.category}|${new Date(e.ts).toLocaleDateString()}] ${e.text.slice(0, 600)}`).join('\n---\n');
+    return scored.map(e => {
+      const date = e.ts ? new Date(e.ts).toLocaleDateString() : '';
+      const src = e.source ? `vault:${e.source}` : (date || 'history');
+      return `[${e.category}|${src}] ${e.text.slice(0, 600)}`;
+    }).join('\n---\n');
   } catch { return ''; }
 }
 
@@ -1169,6 +1483,27 @@ function tryFastExecution(message, language = 'BR') {
     }
   }
 
+  // ── APPS INSTALADOS (Mac): scanner descobre Windsurf, Cursor, Notion, etc ──
+  // Captura "abre <nome do app>" / "open <name>" — extrai o nome e busca no índice.
+  if (IS_MAC) {
+    const appOpenMatch = msg.match(/^(?:jarvis[,.]?\s+)?(?:abr[aie]|open|acesse?|inicia[r]?|abr[ie] o app|abre o programa)\s+(?:o\s+|a\s+|the\s+)?(.+?)(?:\s+pra\s+mim|\s+por favor|\s*[?!.]?\s*)$/i);
+    if (appOpenMatch) {
+      const candidate = appOpenMatch[1].replace(/\s+(app|programa|aplicativo|aplicacao|aplicação)$/i, '').trim();
+      const appName = findMacApp(candidate);
+      if (appName) {
+        try {
+          execSync(shellOpenApp(appName), { shell: true, timeout: 3000 });
+          const summaries = {
+            BR: `${appName} aberto.`,
+            ES: `${appName} abierto.`,
+            EN: `${appName} opened.`,
+          };
+          return { output: `[system] open -a "${appName}"`, summary: summaries[language] || summaries.EN };
+        } catch (e) { /* falha vai cair pro próximo handler */ }
+      }
+    }
+  }
+
   // ═══════════════════════════════════════════════════════
   // SMART HOOKS — Ações comuns executadas instantaneamente
   // ═══════════════════════════════════════════════════════
@@ -1259,7 +1594,8 @@ function tryFastExecution(message, language = 'BR') {
       spawn('bash', ['-c', macCmd], { detached: true, stdio: 'ignore' });
     } else if (IS_WIN) {
       const psCmd = `powershell -Command "Start-Sleep -Seconds ${timerSec}; [System.Media.SystemSounds]::Exclamation.Play(); Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('${timerLabel}','JARVIS - Timer')"`;
-      spawn('cmd', ['/c', psCmd], { detached: true, shell: true, stdio: 'ignore' });
+      // cmd /c já é o shell — shell:true seria redundante e dispara DEP0190
+      spawn('cmd', ['/c', psCmd], { detached: true, stdio: 'ignore', windowsHide: true });
     } else {
       // Linux: notify-send + paplay
       const linuxCmd = `sleep ${timerSec} && (paplay /usr/share/sounds/freedesktop/stereo/complete.oga 2>/dev/null; notify-send 'JARVIS - Timer' '${timerLabel}')`;
@@ -1476,6 +1812,10 @@ async function trySmartFastExecution(message, language = 'BR') {
   try {
     // Prompt dinamico por SO
     const osName = IS_MAC ? 'macOS' : IS_WIN ? 'Windows' : 'Linux';
+    // Lista de apps instalados no Mac — dá ao GPT-mini contexto pra abrir apps que ele não conhece
+    const installedAppsHint = IS_MAC
+      ? `\n- INSTALLED APPS (use exact name): ${getMacAppIndex().map(a => a.name).join(', ').slice(0, 1500)}`
+      : '';
     const sysPrompt = IS_MAC ? `You are a macOS command generator. Given a user request, output ONLY a single macOS shell command to execute it. Rules:
 - To open URLs: open "https://..."
 - To search YouTube: open "https://www.youtube.com/results?search_query=ENCODED_QUERY"
@@ -1483,7 +1823,7 @@ async function trySmartFastExecution(message, language = 'BR') {
 - To open apps: open -a "App Name" (e.g. "Google Chrome", "Microsoft Excel", "Obsidian")
 - To open folders: open "PATH"
 - URL-encode search queries (spaces=%20 or +)
-- Output ONLY the command, nothing else. No explanation. No markdown.
+- Output ONLY the command, nothing else. No explanation. No markdown.${installedAppsHint}
 - If you cannot generate a safe command, output exactly: SKIP` : `You are a Windows command generator. Given a user request, output ONLY a single Windows shell command to execute it. Rules:
 - To open URLs: start "" "https://..."
 - To search YouTube: start "" "https://www.youtube.com/results?search_query=ENCODED_QUERY"
@@ -1775,6 +2115,10 @@ MODE OF OPERATION:
 - EXECUÇÃO COM CLAUDE: Ao receber uma tarefa, delegue ao Claude Code CLI com contexto completo e instruções precisas. Monitore a execução. Entregue o resultado final validado.
 - PROATIVIDADE: Se durante a execução você perceber algo que pode melhorar, FAÇA. Não espere pedir — entregue mais do que foi pedido.
 
+${(() => {
+  const profile = loadUserProfile();
+  return profile ? `USER PROFILE (sempre verdadeiro, use para reconhecer e tratar o usuário):\n${profile}\n` : '';
+})()}
 PERSISTENT MEMORY:
 ${memory || '(empty memory)'}
 
@@ -2864,7 +3208,18 @@ YOUR CAPABILITIES: You SEE the screen in real-time, CONTROL mouse and keyboard, 
 
 RULE: For ANY request that is not pure knowledge → call "execute_task". NEVER say "I can't". If asked "what's on my screen" → execute_task. ALWAYS execute_task.`
     };
-    const instructions = INSTRUCTIONS[language] || INSTRUCTIONS.EN;
+    let instructions = INSTRUCTIONS[language] || INSTRUCTIONS.EN;
+
+    // Anexa USER PROFILE (Pessoa/Preferência ingeridas) — Realtime precisa saber quem é o usuário
+    const profile = loadUserProfile();
+    if (profile) {
+      const profileHeader = {
+        BR: '\n\nSOBRE O USUÁRIO (sempre verdadeiro, use para se referir e cumprimentar corretamente):\n',
+        ES: '\n\nSOBRE EL USUARIO (siempre verdadero, úsalo para referirte y saludar correctamente):\n',
+        EN: '\n\nABOUT THE USER (always true, use to refer to and greet correctly):\n',
+      };
+      instructions += (profileHeader[language] || profileHeader.EN) + profile.slice(0, 1500);
+    }
 
     const tools = [{
       type: 'function',
@@ -2894,16 +3249,26 @@ RULE: For ANY request that is not pure knowledge → call "execute_task". NEVER 
           instructions,
           audio: {
             input: {
-              turn_detection: { type: 'server_vad', threshold: 0.5, prefix_padding_ms: 300, silence_duration_ms: 500 },
+              // VAD mais tolerante: dá tempo pro usuário respirar/pensar.
+              // threshold 0.45 = boa precisão sem cortar fala baixa;
+              // silence 850ms = não corta pausas naturais entre frases.
+              turn_detection: {
+                type: 'server_vad',
+                threshold: 0.45,
+                prefix_padding_ms: 350,
+                silence_duration_ms: 850,
+                interrupt_response: true,
+                create_response: true,
+              },
               transcription: {
                 model: 'whisper-1',
                 language: { BR: 'pt', ES: 'es', EN: 'en' }[language] || 'en'
               }
             },
-            output: { voice }
+            output: { voice, speed: 1.0 }
           },
           tools,
-          tool_choice: 'auto'
+          tool_choice: 'auto',
         }
       })
     });
@@ -3343,6 +3708,19 @@ app.get('/api/notifications', (req, res) => {
   });
 });
 
+// GET /api/user/current — informa qual user namespace o server está usando
+app.get('/api/user/current', (req, res) => {
+  res.json({
+    user: JARVIS_USER,
+    files: {
+      memory: path.basename(MEMORY_FILE),
+      history: path.basename(HISTORY_FILE),
+      embeddings: path.basename(EMBEDDINGS_FILE),
+    },
+    note: 'Para mudar de user: pare o server, defina JARVIS_USER=<slug> no .env e reinicie.',
+  });
+});
+
 // GET /api/stats - Session metrics for cockpit
 app.get('/api/stats', (req, res) => {
   const uptime = Date.now() - sessionStats.startTime;
@@ -3360,6 +3738,51 @@ app.get('/api/stats', (req, res) => {
       haiku:  pools.haiku.pool.length,
     }
   });
+});
+
+// GET /api/metrics - Per-endpoint latency + pool detail (metrics dashboard)
+app.get('/api/metrics', (req, res) => {
+  const endpoints = [];
+  for (const [route, m] of _endpointMetrics) {
+    endpoints.push({
+      route,
+      hits: m.hits,
+      errors: m.errors,
+      errorRate: m.hits ? +(m.errors / m.hits * 100).toFixed(2) : 0,
+      avgMs: m.hits ? Math.round(m.totalMs / m.hits) : 0,
+      minMs: m.minMs === Infinity ? 0 : m.minMs,
+      maxMs: m.maxMs,
+      lastTs: m.lastTs,
+    });
+  }
+  endpoints.sort((a, b) => b.hits - a.hits);
+
+  res.json({
+    uptime: Date.now() - sessionStats.startTime,
+    endpoints,
+    pool: {
+      opus:   { ready: pools.opus.pool.length,   spawning: pools.opus.spawning?.length || 0,   target: pools.opus.targetSize || 1 },
+      sonnet: { ready: pools.sonnet.pool.length, spawning: pools.sonnet.spawning?.length || 0, target: pools.sonnet.targetSize || 3 },
+      haiku:  { ready: pools.haiku.pool.length,  spawning: pools.haiku.spawning?.length || 0,  target: pools.haiku.targetSize || 4 },
+    },
+    session: {
+      requests: sessionStats.requests,
+      tokensIn: sessionStats.tokensIn,
+      tokensOut: sessionStats.tokensOut,
+      lastLatency: sessionStats.lastAckLatency || sessionStats.lastLatency,
+    },
+    embeddings: {
+      count: (loadEmbeddings() || []).length,
+      max: MAX_EMBEDDINGS,
+    },
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// GET /api/metrics/reset — zera contadores (não impacta sessionStats)
+app.post('/api/metrics/reset', (req, res) => {
+  _endpointMetrics.clear();
+  res.json({ ok: true });
 });
 
 // POST /api/attach - Upload file attachment (supports text files + PDF extraction)
@@ -3552,10 +3975,86 @@ async function fetchLHMStats() {
   }
 }
 
-// GET /api/system-stats - CPU/GPU/RAM via Python psutil+wmi (mais confiavel)
+// macOS native stats — system_profiler + sysctl (sem necessitar Python)
+async function fetchMacStats() {
+  if (process.platform !== 'darwin') return null;
+  try {
+    const result = {
+      cpu: { name: null, usage: null, temp: null, cores: os.cpus().length },
+      gpu: { name: null, temp: null, vram: null },
+      ram: {
+        usage: Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 100),
+        total: Math.round(os.totalmem() / (1024 ** 3)),
+        free: Math.round(os.freemem() / (1024 ** 3)),
+        type: null,
+      },
+    };
+
+    // CPU info via sysctl
+    try {
+      const cpuName = execSync('sysctl -n machdep.cpu.brand_string', { encoding: 'utf8', timeout: 1000 }).trim();
+      if (cpuName) result.cpu.name = cpuName;
+    } catch {}
+    // Apple Silicon usa um sysctl diferente
+    if (!result.cpu.name) {
+      try {
+        const chip = execSync('sysctl -n hw.model', { encoding: 'utf8', timeout: 1000 }).trim();
+        if (chip) result.cpu.name = chip;
+      } catch {}
+    }
+
+    // CPU usage via top (1 sample)
+    try {
+      const top = execSync('top -l 1 -n 0 -s 0 2>/dev/null | grep -E "^CPU"', { encoding: 'utf8', timeout: 2000 });
+      const m = top.match(/(\d+\.?\d*)% user.*?(\d+\.?\d*)% sys/);
+      if (m) result.cpu.usage = Math.round(parseFloat(m[1]) + parseFloat(m[2]));
+    } catch {}
+
+    // GPU via system_profiler (json)
+    try {
+      const gpuJson = execSync('system_profiler SPDisplaysDataType -json 2>/dev/null', { encoding: 'utf8', timeout: 4000 });
+      const parsed = JSON.parse(gpuJson);
+      const displays = parsed?.SPDisplaysDataType || [];
+      if (displays.length > 0) {
+        const g = displays[0];
+        result.gpu.name = g.sppci_model || g._name || null;
+        const vramRaw = g.spdisplays_vram_shared || g.spdisplays_vram || '';
+        const vm = String(vramRaw).match(/(\d+)\s*(GB|MB)/i);
+        if (vm) {
+          const value = parseInt(vm[1], 10);
+          result.gpu.vram = vm[2].toUpperCase() === 'GB' ? value : Math.round(value / 1024);
+        }
+      }
+    } catch {}
+
+    // RAM type via system_profiler
+    try {
+      const memJson = execSync('system_profiler SPMemoryDataType -json 2>/dev/null', { encoding: 'utf8', timeout: 3000 });
+      const memParsed = JSON.parse(memJson);
+      const items = memParsed?.SPMemoryDataType || [];
+      if (items.length > 0) {
+        const m = items[0];
+        const type = m.dimm_type || m.SPMemoryDataType?.[0]?.dimm_type;
+        if (type) result.ram.type = type;
+      }
+    } catch {}
+
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+// GET /api/system-stats - CPU/GPU/RAM via plataforma-nativa (Mac: system_profiler, Win: psutil+wmi)
 app.get('/api/system-stats', async (req, res) => {
   try {
-    // Tenta LHM primeiro (se rodando)
+    // macOS: usar tools nativos (mais rápido, sem Python)
+    if (process.platform === 'darwin') {
+      const macStats = await fetchMacStats();
+      if (macStats) return res.json({ ...macStats, source: 'macOS-native' });
+    }
+
+    // Tenta LHM primeiro (Windows)
     const lhm = await fetchLHMStats();
     if (lhm && (lhm.cpuTemp || lhm.gpuTemp)) {
       return res.json({
@@ -4066,50 +4565,141 @@ app.get('/api/obsidian/note', (req, res) => {
   }
 });
 
+// Mapeia categorias do modal para pastas e a category usada nos embeddings.
+const INGEST_CATEGORY_MAP = {
+  projeto:     { folder: 'Projetos',           emb: 'project' },
+  decisao:     { folder: 'Decisões Técnicas',  emb: 'decision' },
+  pessoa:      { folder: 'Pessoas',            emb: 'person', persistToProfile: true },
+  aprendizado: { folder: 'Aprendizados',       emb: 'skill' },
+  preferencia: { folder: 'Preferências',       emb: 'preference', persistToProfile: true },
+  negocio:     { folder: 'Negócios & Finanças', emb: 'project' },
+};
+
+// Arquivo de identidade do usuário — SEMPRE injetado no system prompt.
+// "Pessoa" e "Preferência" entram aqui para garantir reconhecimento independente do RAG.
+const USER_PROFILE_FILE = path.join(SYSTEM_DIR, `JARVIS-USER-PROFILE${USER_SUFFIX}.md`);
+
+function loadUserProfile() {
+  try {
+    if (!fs.existsSync(USER_PROFILE_FILE)) return '';
+    return fs.readFileSync(USER_PROFILE_FILE, 'utf-8').trim();
+  } catch { return ''; }
+}
+
+function appendToUserProfile(category, text) {
+  try {
+    const sectionTitle = category === 'pessoa' ? 'Sobre o usuário' : 'Preferências';
+    const date = new Date().toISOString().slice(0, 10);
+    const block = `\n## ${sectionTitle} (${date})\n${text.trim()}\n`;
+    fs.appendFileSync(USER_PROFILE_FILE, block);
+  } catch (e) {
+    console.error('[JARVIS] appendToUserProfile failed:', e.message);
+  }
+}
+
+// Indexa imediatamente um chunk em memory-embeddings.json (sem passar por gate).
+// Ingest manual é sempre "intencional" — usuário decidiu salvar.
+async function indexIngestedNote({ text, category, source, title }) {
+  if (!openai) return 0;
+  try {
+    const entries = loadEmbeddings();
+    const chunks = chunkText(`${title}\n\n${text}`);
+    let added = 0;
+    for (const chunk of chunks) {
+      const embedding = await embed(chunk);
+      if (!embedding) continue;
+      entries.push({
+        text: chunk.slice(0, 1200),
+        category,
+        source,
+        embedding,
+        ts: new Date().toISOString(),
+        tokens: Math.ceil(chunk.length / 4),
+        ingested: true,
+      });
+      added++;
+    }
+    if (added > 0) saveEmbeddings(entries);
+    return added;
+  } catch (e) {
+    console.error('[JARVIS] indexIngestedNote error:', e.message);
+    return 0;
+  }
+}
+
 // POST /api/obsidian/ingest — create note from text, file content, or session
 app.post('/api/obsidian/ingest', express.json({ limit: '10mb' }), async (req, res) => {
   try {
     const { type, text, category, fileName, fileContent, folderPath } = req.body;
 
     if (type === 'text' && text) {
-      // Generate note title and content via GPT-4o-mini
-      let title = 'Novo Conhecimento';
+      let title = '';
       let noteContent = text;
-      let folder = category || 'auto';
+      let folder = '';
+      let embCategory = 'knowledge';
 
-      if (openai && folder === 'auto') {
+      // Categoria explícita: usa mapping; senão, GPT-mini decide
+      const mapEntry = INGEST_CATEGORY_MAP[category];
+      if (mapEntry) {
+        folder = mapEntry.folder;
+        embCategory = mapEntry.emb;
+      }
+
+      if (openai && (!category || category === 'auto' || !mapEntry)) {
         try {
           const aiRes = await openai.chat.completions.create({
             model: 'gpt-4o-mini',
             messages: [
-              { role: 'system', content: 'Organize this knowledge into an Obsidian note. Return JSON: {"title":"short title","folder":"best folder (Projetos|Negócios & Finanças|Marketing Digital|Programação & IA|Tecnologias)","content":"organized markdown with [[links]] to related concepts"}' },
+              { role: 'system', content: 'Organize this knowledge into an Obsidian note. Return JSON: {"title":"short title (max 60 chars)","folder":"best folder (Projetos|Negócios & Finanças|Pessoas|Aprendizados|Preferências|Programação & IA|Tecnologias)","content":"organized markdown with [[links]] to related concepts"}' },
               { role: 'user', content: text }
             ],
             response_format: { type: 'json_object' },
-            max_tokens: 2000
+            max_tokens: 1500
           });
           const parsed = JSON.parse(aiRes.choices[0].message.content);
           title = parsed.title || title;
-          folder = parsed.folder || 'geral';
+          folder = parsed.folder || folder || 'Geral';
           noteContent = parsed.content || text;
         } catch {}
       }
 
-      // Map category to folder
-      const folderMap = {
-        projeto: 'Projetos', decisao: 'Decisões Técnicas',
-        pessoa: '', aprendizado: '', preferencia: '',
-        negocio: 'Negócios & Finanças', auto: folder
-      };
-      const targetFolder = folderMap[category] || folder;
-      const targetDir = targetFolder ? path.join(OBSIDIAN_VAULT, targetFolder) : OBSIDIAN_VAULT;
+      // Title fallback: pega primeira frase ou começo do texto
+      if (!title) {
+        const firstSentence = text.split(/[.!?\n]/)[0].trim().slice(0, 60);
+        title = firstSentence || `${category || 'Nota'} ${new Date().toISOString().slice(0, 10)}`;
+      }
+
+      const safeName = title.replace(/[<>:"/\\|?*]/g, '').substring(0, 80).trim() || 'Nota';
+      const targetDir = folder ? path.join(OBSIDIAN_VAULT, folder) : OBSIDIAN_VAULT;
       if (!fs.existsSync(targetDir)) fs.mkdirSync(targetDir, { recursive: true });
 
-      const safeName = title.replace(/[<>:"/\\|?*]/g, '').substring(0, 80);
-      const filePath = path.join(targetDir, `${safeName}.md`);
-      fs.writeFileSync(filePath, noteContent, 'utf-8');
+      // Dedupe: se já existe, sufixar com timestamp
+      let filePath = path.join(targetDir, `${safeName}.md`);
+      if (fs.existsSync(filePath)) {
+        filePath = path.join(targetDir, `${safeName} (${Date.now()}).md`);
+      }
 
-      return res.json({ ok: true, path: path.relative(OBSIDIAN_VAULT, filePath).replace(/\\/g, '/'), title });
+      // Front matter para Obsidian
+      const frontMatter = `---\ncreated: ${new Date().toISOString()}\ncategory: ${category || 'auto'}\n---\n\n# ${title}\n\n`;
+      fs.writeFileSync(filePath, frontMatter + noteContent, 'utf-8');
+
+      // Persistir em USER-PROFILE.md (sempre no prompt) para Pessoa/Preferência
+      if (mapEntry?.persistToProfile) {
+        appendToUserProfile(category, text);
+      }
+
+      // Indexar nos embeddings — sem isso o RAG NUNCA encontra
+      const relPath = path.relative(OBSIDIAN_VAULT, filePath).replace(/\\/g, '/');
+      const chunks = await indexIngestedNote({ text, category: embCategory, source: relPath, title });
+
+      return res.json({
+        ok: true,
+        path: relPath,
+        title,
+        folder,
+        embedded: chunks,
+        in_profile: !!mapEntry?.persistToProfile,
+      });
     }
 
     if (type === 'file' && fileContent) {
@@ -4193,6 +4783,146 @@ app.post('/api/obsidian/ingest', express.json({ limit: '10mb' }), async (req, re
     res.status(400).json({ error: 'Invalid type. Use: text, file, folder, or session' });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ═══════════════════════════════════════════════
+// MEMORY ADMIN — Inspect / Reset / Seed embeddings
+// ═══════════════════════════════════════════════
+
+// GET /api/memory/stats — quanto conhecimento o JARVIS tem indexado
+app.get('/api/memory/stats', (req, res) => {
+  try {
+    const entries = loadEmbeddings();
+    const byCategory = {};
+    const bySource = { vault: 0, history: 0 };
+    let oldestTs = null, newestTs = null;
+    for (const e of entries) {
+      byCategory[e.category] = (byCategory[e.category] || 0) + 1;
+      if (e.source) bySource.vault++; else bySource.history++;
+      if (!oldestTs || e.ts < oldestTs) oldestTs = e.ts;
+      if (!newestTs || e.ts > newestTs) newestTs = e.ts;
+    }
+    res.json({
+      ok: true,
+      total: entries.length,
+      max: MAX_EMBEDDINGS,
+      byCategory,
+      bySource,
+      oldest: oldestTs,
+      newest: newestTs,
+      file: EMBEDDINGS_FILE,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// POST /api/memory/seed-vault — indexa o vault Obsidian inteiro nos embeddings.
+// Body: { reset?: boolean } — se true, apaga embeddings existentes antes.
+app.post('/api/memory/seed-vault', express.json({ limit: '1mb' }), async (req, res) => {
+  if (!openai) return res.status(503).json({ ok: false, error: 'OpenAI não configurado' });
+  if (!fs.existsSync(OBSIDIAN_VAULT)) {
+    return res.status(404).json({ ok: false, error: `Vault não encontrado: ${OBSIDIAN_VAULT}` });
+  }
+
+  const reset = !!(req.body && req.body.reset);
+
+  const walkMd = (dir, out = []) => {
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith('.')) continue;
+      const full = path.join(dir, name);
+      const stat = fs.statSync(full);
+      if (stat.isDirectory()) walkMd(full, out);
+      else if (name.endsWith('.md')) out.push(full);
+    }
+    return out;
+  };
+
+  const categorizeFromPath = (filePath) => {
+    const lower = filePath.toLowerCase();
+    if (lower.includes('agentes')) return 'agent';
+    if (lower.includes('skill')) return 'skill';
+    if (lower.includes('workflow')) return 'workflow';
+    if (lower.includes('decisoes') || lower.includes('decisões')) return 'decision';
+    if (lower.includes('sistemas')) return 'system';
+    if (lower.includes('tecnologias')) return 'tech';
+    return 'knowledge';
+  };
+
+  // Fire and forget — long-running, retorna logo
+  res.json({ ok: true, status: 'started', vault: OBSIDIAN_VAULT, message: 'Indexação em background. Verifique /api/memory/stats.' });
+
+  (async () => {
+    const startedAt = Date.now();
+    let entries = reset ? [] : loadEmbeddings();
+    const indexed = new Set(entries.filter(e => e.source).map(e => e.source));
+    const files = walkMd(OBSIDIAN_VAULT);
+    let added = 0, failed = 0;
+
+    for (const file of files) {
+      const rel = path.relative(OBSIDIAN_VAULT, file);
+      if (indexed.has(rel)) continue;
+      try {
+        const content = fs.readFileSync(file, 'utf8').trim();
+        if (!content) continue;
+        const title = path.basename(file, '.md');
+        const category = categorizeFromPath(rel);
+        const full = `Note: ${title} (${rel})\n\n${content}`;
+        for (const chunk of chunkText(full)) {
+          const emb = await embed(chunk);
+          if (!emb) { failed++; continue; }
+          entries.push({
+            text: chunk.slice(0, 1200),
+            category,
+            source: rel,
+            embedding: emb,
+            ts: new Date().toISOString(),
+            tokens: Math.ceil(chunk.length / 4),
+          });
+          added++;
+        }
+        // checkpoint a cada 30 chunks
+        if (added > 0 && added % 30 === 0) saveEmbeddings(entries);
+      } catch (e) {
+        failed++;
+      }
+    }
+    saveEmbeddings(entries);
+    console.log(`[JARVIS] seed-vault DONE: +${added} chunks, ${failed} failed, total=${entries.length} in ${(Date.now()-startedAt)/1000}s`);
+  })().catch(e => console.error('[JARVIS] seed-vault error:', e.message));
+});
+
+// POST /api/memory/reset — apaga embeddings (irreversível)
+app.post('/api/memory/reset', (req, res) => {
+  try {
+    saveEmbeddings([]);
+    res.json({ ok: true, message: 'Embeddings reset' });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// GET /api/memory/search?q=...&k=10 — testar retrieval sem fazer chat
+app.get('/api/memory/search', async (req, res) => {
+  const query = (req.query.q || '').toString().trim();
+  const k = Math.min(20, parseInt(req.query.k || '5', 10));
+  if (!query) return res.status(400).json({ ok: false, error: 'missing q' });
+  if (!openai) return res.status(503).json({ ok: false, error: 'OpenAI não configurado' });
+  try {
+    const queryEmb = await embed(query);
+    if (!queryEmb) return res.json({ ok: true, results: [] });
+    const entries = loadEmbeddings();
+    const scored = entries.map(e => ({
+      score: cosineSimilar(queryEmb, e.embedding),
+      category: e.category,
+      source: e.source || null,
+      text: e.text.slice(0, 400),
+      ts: e.ts,
+    })).sort((a, b) => b.score - a.score).slice(0, k);
+    res.json({ ok: true, count: entries.length, results: scored });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
   }
 });
 
@@ -4320,6 +5050,119 @@ app.get('/api/screen-state', (req, res) => {
 app.get('/api/clipboard', (req, res) => {
   res.json(_lastClipboard || { clipboard: null, analysis: null });
 });
+
+// ═══════════════════════════════════════════════
+// SANDBOX — Filtra ações geradas pela IA antes de executar
+// ═══════════════════════════════════════════════
+
+// Comandos shell permitidos (whitelist conservadora). Tudo fora dessa lista
+// é bloqueado para prevenir uso indevido em caso de prompt injection.
+const SHELL_WHITELIST = [
+  // App / file open
+  /^open(\s|$)/i,                       // macOS open
+  /^start(\s|$)/i,                      // Windows start
+  /^xdg-open(\s|$)/i,                   // Linux xdg-open
+  // URLs / browser
+  /^osascript\s+-e\s+["'][^"']+["']\s*$/i, // osascript inline simples
+  // Comandos read-only comuns
+  /^(ls|pwd|whoami|date|hostname|uname)(\s|$)/i,
+  // System info macOS
+  /^system_profiler(\s|$)/i,
+  /^sysctl(\s+-n\s+[a-z._]+)?$/i,
+  /^pmset\s+-g(\s|$)/i,
+  /^vm_stat(\s|$)/i,
+  // Networking utilities
+  /^(curl|wget)\s+(-[A-Za-z]+\s+)*https?:\/\//i,
+  // Notificações
+  /^afplay\s+\/System\/Library\/Sounds\//i,
+];
+
+// Padrões SEMPRE bloqueados (mesmo se passem na whitelist por engano)
+const SHELL_BLOCKLIST = [
+  /\brm\s+-rf?\s+\//i,           // rm -rf /
+  /\bsudo\b/i,                    // sudo qualquer coisa
+  /\bdd\s+if=/i,                  // dd
+  /\bmkfs(\.|\s)/i,               // format
+  /\bchmod\s+-R\s+777/i,
+  /\bchown\s+-R/i,
+  />\s*\/dev\/sd[a-z]/i,          // sobrescrever disco
+  /\bshutdown(\s|$)|\breboot(\s|$)|\bhalt(\s|$)/i,
+  /\bcurl\s+[^|]*\|\s*(sh|bash|zsh)/i,  // curl | sh
+  /\bwget\s+[^|]*\|\s*(sh|bash|zsh)/i,
+  /\beval\s+/i,
+  /\$\(.*\$\(/,                   // command substitution aninhada
+  /;\s*(rm|sudo|chmod|chown)/i,
+  /\|\s*(sh|bash|zsh|python|node|perl|ruby)\s*$/i,
+];
+
+function isShellCommandSafe(cmd) {
+  if (!cmd || typeof cmd !== 'string') return { safe: false, reason: 'empty_command' };
+  if (cmd.length > 2000) return { safe: false, reason: 'command_too_long' };
+
+  // Blocklist sempre vence
+  for (const p of SHELL_BLOCKLIST) {
+    if (p.test(cmd)) return { safe: false, reason: `blocklist:${p.source.slice(0, 30)}` };
+  }
+
+  // Whitelist
+  for (const p of SHELL_WHITELIST) {
+    if (p.test(cmd)) return { safe: true };
+  }
+
+  return { safe: false, reason: 'not_in_whitelist' };
+}
+
+// Para `key` action — bloqueia atalhos destrutivos
+const KEY_BLOCKLIST = new Set([
+  'cmd+shift+option+esc', // force quit
+  'ctrl+alt+del',
+]);
+
+function sandboxActions(actions) {
+  if (!Array.isArray(actions)) return { safe: [], blocked: [] };
+  const safe = [];
+  const blocked = [];
+
+  for (const action of actions) {
+    if (!action || typeof action !== 'object') {
+      blocked.push({ action, reason: 'invalid_action' });
+      continue;
+    }
+
+    const type = (action.type || '').toLowerCase();
+
+    if (type === 'shell') {
+      const check = isShellCommandSafe(action.command);
+      if (!check.safe) {
+        blocked.push({ action, reason: check.reason });
+        continue;
+      }
+    } else if (type === 'key') {
+      const keys = (action.keys || action.key || '').toLowerCase().replace(/\s/g, '');
+      if (KEY_BLOCKLIST.has(keys)) {
+        blocked.push({ action, reason: 'dangerous_keys' });
+        continue;
+      }
+    } else if (type === 'type') {
+      // Bloquear `type` com payload massivo
+      if (action.text && action.text.length > 5000) {
+        blocked.push({ action, reason: 'type_too_long' });
+        continue;
+      }
+    } else if (type === 'app_close') {
+      // Não fechar processos críticos do sistema
+      const critical = /(?:WindowServer|Finder|loginwindow|launchd|Dock|SystemUIServer|Cursor|Code|node|Terminal)/i;
+      if (critical.test(action.window || action.handle || '')) {
+        blocked.push({ action, reason: 'critical_process' });
+        continue;
+      }
+    }
+
+    safe.push(action);
+  }
+
+  return { safe, blocked };
+}
 
 // ── POST /api/computer-use/v2 — JARVIS Computer Use v3: Vision-First + Observe-Act Loop ──
 app.post('/api/computer-use/v2', express.json({ limit: '10mb' }), async (req, res) => {
@@ -4450,6 +5293,21 @@ Respond with ONLY a JSON object: {"actions":[...], "expected":"description of wh
     }
     if (!plan || !plan.actions || !plan.actions.length) {
       return res.json({ ok: false, error: 'Empty plan', raw: planResult.substring(0, 500) });
+    }
+
+    // ═══ STEP 6a: Sandbox — bloqueia ações perigosas ANTES de chainar ═══
+    const sandboxResult = sandboxActions(plan.actions);
+    if (sandboxResult.blocked.length > 0) {
+      console.warn(`[JARVIS CU v3] Sandbox BLOCKED ${sandboxResult.blocked.length} actions:`,
+        sandboxResult.blocked.map(b => `${b.action.type}:${b.reason}`).join('; '));
+    }
+    plan.actions = sandboxResult.safe;
+    if (!plan.actions.length) {
+      return res.json({
+        ok: false,
+        error: 'all_actions_blocked_by_sandbox',
+        blocked: sandboxResult.blocked,
+      });
     }
 
     // ═══ STEP 6: Smart Action Chaining — auto-insert waits ═══
@@ -4750,11 +5608,18 @@ let petProcess = null;
 let petRunning = false;
 
 app.post('/api/pet/launch', (req, res) => {
-  // Toggle: if running, kill it
+  // Toggle: se rodando, mata o pet (process group, não só o pid principal — detached)
   if (petRunning && petProcess) {
     try {
-      process.kill(petProcess.pid);
-    } catch(e) {}
+      // Unix: kill com -pid mata o grupo inteiro; Windows: taskkill
+      if (process.platform === 'win32') {
+        try { execSync(`taskkill /pid ${petProcess.pid} /T /F`, { windowsHide: true }); } catch {}
+      } else {
+        try { process.kill(-petProcess.pid, 'SIGTERM'); } catch {
+          try { process.kill(petProcess.pid, 'SIGTERM'); } catch {}
+        }
+      }
+    } catch {}
     petProcess = null;
     petRunning = false;
     return res.json({ ok: true, action: 'closed', message: 'Desktop Pet fechado.' });
@@ -4767,18 +5632,43 @@ app.post('/api/pet/launch', (req, res) => {
       ? path.join('electron', 'dist', 'electron.exe')
       : path.join('electron', 'dist', 'electron');
   const electronExe = path.join(petDir, 'node_modules', electronBinRel);
+
+  // Pre-flight: verifica que electron está instalado (evita ENOENT async).
+  if (!fs.existsSync(electronExe)) {
+    return res.status(503).json({
+      ok: false,
+      error: 'electron_not_installed',
+      message: 'Desktop Pet não instalado. Rode no terminal: cd pet && npm install',
+      expectedPath: electronExe,
+    });
+  }
+
   try {
     petProcess = spawn(electronExe, ['.'], {
       cwd: petDir,
       detached: true,
       stdio: 'ignore',
-      windowsHide: true
+      windowsHide: true,
     });
+
+    // CRÍTICO: 'error' é async — sem este handler, ENOENT vira uncaughtException.
+    petProcess.on('error', (err) => {
+      console.error('[JARVIS Pet] spawn error:', err.message);
+      petRunning = false;
+      petProcess = null;
+    });
+    petProcess.on('exit', (code) => {
+      console.log(`[JARVIS Pet] exited code=${code}`);
+      petRunning = false;
+      petProcess = null;
+    });
+
     petRunning = true;
-    petProcess.on('exit', () => { petRunning = false; petProcess = null; });
     petProcess.unref();
     res.json({ ok: true, action: 'opened', message: 'Desktop Pet aberto!' });
-  } catch(err) {
+  } catch (err) {
+    petProcess = null;
+    petRunning = false;
     res.status(500).json({ ok: false, error: err.message });
   }
 });
@@ -4788,12 +5678,62 @@ let petMicActive = false;
 app.post('/api/pet/mic-state', (req, res) => {
   petMicActive = req.body.active || false;
   pushNotification({ type: 'pet-mic', active: petMicActive });
+  broadcastPet({ type: 'mic-state', active: petMicActive });
   console.log(`[JARVIS Pet] Mic ${petMicActive ? 'ON — Cowork + Voice active' : 'OFF'}`);
   res.json({ ok: true, active: petMicActive });
 });
 
 app.get('/api/pet/mic-state', (req, res) => {
   res.json({ active: petMicActive });
+});
+
+// ═══════════════════════════════════════════════
+// PET STREAM (SSE) — push state em tempo real, sem polling
+// ═══════════════════════════════════════════════
+const petStreamClients = new Set();
+
+function broadcastPet(payload) {
+  const data = `data: ${JSON.stringify({ ...payload, ts: Date.now() })}\n\n`;
+  for (const res of petStreamClients) {
+    try { res.write(data); } catch {}
+  }
+}
+
+function petCurrentState() {
+  // mapeia para os estados do desenho (idle/listening/thinking/speaking)
+  if (_lastAction && _lastAction.kind === 'busy') return 'thinking';
+  if (petMicActive) return 'listening';
+  return 'idle';
+}
+
+app.get('/api/pet/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+
+  petStreamClients.add(res);
+
+  // Estado inicial
+  res.write(`data: ${JSON.stringify({
+    type: 'snapshot',
+    online: true,
+    state: petCurrentState(),
+    mic: petMicActive,
+    ts: Date.now(),
+  })}\n\n`);
+
+  // Heartbeat a cada 25s para manter conexão viva
+  const heartbeat = setInterval(() => {
+    try { res.write(`: ping\n\n`); } catch {}
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    petStreamClients.delete(res);
+  });
+
+  console.log(`[JARVIS Pet] SSE client connected (total: ${petStreamClients.size})`);
 });
 
 // LEGACY ENDPOINTS (kept for backward compatibility)

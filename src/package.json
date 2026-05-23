@@ -4,8 +4,9 @@
   "description": "JARVIS - Iron Man Voice Assistant with Claude AI",
   "type": "module",
   "scripts": {
-    "jarvis": "node server.js",
-    "start": "node server.js"
+    "jarvis": "node start.cjs",
+    "start": "node start.cjs",
+    "start:raw": "node server.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.82.0",

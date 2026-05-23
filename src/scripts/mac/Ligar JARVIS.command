@@ -146,8 +146,8 @@ printf "${C_RESET}\n"
 # Abre o navegador depois de 3 segundos (background)
 ( sleep 3 && open "http://localhost:3000" ) &
 
-# Sobe o server (bloqueante)
-node server.js
+# Sobe o server (bloqueante) — start.cjs filtra warnings de deps externas
+node start.cjs
 
 # Se chegar aqui, o servidor parou
 echo

@@ -393,33 +393,75 @@ function draw() {
 
 draw();
 
-// --- Status polling ---
+// --- Status: SSE stream (push) com fallback para polling ---
 const tooltip = document.getElementById('tooltip');
+const STREAM_URL = 'http://localhost:3000/api/pet/stream';
+let eventSource = null;
+let pollFallbackTimer = null;
+let lastEventTs = Date.now();
 
-async function pollStatus() {
+function setOnline(state) {
+  if (STATES[state]) currentState = state;
+  else currentState = 'idle';
+  tooltip.textContent = 'JARVIS — Online';
+  lastEventTs = Date.now();
+}
+
+function setOffline() {
+  currentState = 'idle';
+  tooltip.textContent = 'JARVIS — Offline';
+}
+
+function startStream() {
+  if (eventSource) try { eventSource.close(); } catch {}
   try {
-    if (window.jarvis) {
-      const result = await window.jarvis.getStatus();
-      if (result && result.online) {
-        const state = result.state || 'idle';
-        if (STATES[state]) currentState = state;
-        else currentState = 'idle';
-        tooltip.textContent = 'JARVIS — Online';
-      } else {
-        currentState = 'idle';
-        tooltip.textContent = 'JARVIS — Offline';
+    eventSource = new EventSource(STREAM_URL);
+    eventSource.onopen = () => {
+      tooltip.textContent = 'JARVIS — Online';
+      clearInterval(pollFallbackTimer);
+      pollFallbackTimer = null;
+    };
+    eventSource.onmessage = (e) => {
+      try {
+        const data = JSON.parse(e.data);
+        if (data.type === 'snapshot') {
+          setOnline(data.state);
+        } else if (data.type === 'mic-state') {
+          setOnline(data.active ? 'listening' : 'idle');
+        } else if (data.type === 'state') {
+          setOnline(data.state);
+        }
+      } catch {}
+    };
+    eventSource.onerror = () => {
+      // reconnect implícito do EventSource (~3s); ativar polling fallback
+      setOffline();
+      if (!pollFallbackTimer) {
+        pollFallbackTimer = setInterval(pollStatusFallback, 15000);
       }
-    } else {
-      tooltip.textContent = 'JARVIS — No bridge';
-    }
+    };
   } catch {
-    currentState = 'idle';
-    tooltip.textContent = 'JARVIS — Offline';
+    pollFallbackTimer = setInterval(pollStatusFallback, 15000);
   }
 }
 
-pollStatus();
-setInterval(pollStatus, 10000);
+async function pollStatusFallback() {
+  try {
+    if (window.jarvis) {
+      const result = await window.jarvis.getStatus();
+      if (result && result.online) setOnline(result.state || 'idle');
+      else setOffline();
+    }
+  } catch {
+    setOffline();
+  }
+}
+
+startStream();
+// Watchdog: se nenhum evento em 90s, força reconnect
+setInterval(() => {
+  if (Date.now() - lastEventTs > 90000) startStream();
+}, 30000);
 
 // === MIC BUTTON — Toggle Cowork + Voice ===
 const micBtn = document.getElementById('mic-btn');

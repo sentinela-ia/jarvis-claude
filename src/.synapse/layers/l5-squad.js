@@ -56,8 +56,17 @@ class L5SquadProcessor extends LayerProcessor {
    * @returns {{ rules: string[], metadata: object } | null}
    */
   process(context) {
-    const { session, config } = context;
+    const { session, config, prompt } = context;
     const { synapsePath } = config;
+
+    // Lazy-load gate: skip o processamento completo se nem session nem prompt
+    // sugerem contexto de squad. Evita scan de filesystem e parsing de manifests
+    // quando o usuário está em conversa normal.
+    const hasActiveSquad = !!(session && (session.active_squad || session.activeSquad));
+    const squadHinted = typeof prompt === 'string' && /\bsquad\b|@squad|\/squads\//i.test(prompt);
+    if (!hasActiveSquad && !squadHinted) {
+      return null;
+    }
 
     // 1. Resolve squads/ directory (sibling of .synapse/)
     const projectRoot = path.dirname(synapsePath);

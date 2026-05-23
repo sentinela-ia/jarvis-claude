@@ -57,9 +57,13 @@ function getFullPath() {
     'C:\\Program Files\\nodejs',
     'C:\\Program Files\\Git\\cmd',
     'C:\\Program Files\\Git\\bin',
-    'C:\\Program Files\\Python311',
-    'C:\\Program Files\\Python311\\Scripts',
+    // Python — detecta versões 3.10 a 3.13 dinâmicamente em vez de hardcoded
+    ...['Python310', 'Python311', 'Python312', 'Python313']
+      .flatMap(v => [`C:\\Program Files\\${v}`, `C:\\Program Files\\${v}\\Scripts`])
+      .filter(p => { try { return fs.existsSync(p); } catch { return false; } }),
     path.join(os.homedir(), 'AppData', 'Roaming', 'npm'),
+    path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python311'),
+    path.join(os.homedir(), 'AppData', 'Local', 'Programs', 'Python', 'Python312'),
   ] : [
     '/usr/local/bin',
     '/usr/bin',
@@ -84,23 +88,35 @@ function findJarvisDir() {
     } catch {}
   }
 
-  const candidates = [
-    // 1. Portable .exe: Electron seta com a pasta onde o .exe está
-    process.env.PORTABLE_EXECUTABLE_DIR,
-    // 2. Pasta onde o executável está
-    path.dirname(process.execPath),
-    // 3. Source mode: launcher/ está dentro do JARVIS
-    path.resolve(__dirname, '..'),
-    // 4. CWD
-    process.cwd(),
-    // 5. Locais comuns de instalação
+  const IS_WIN_LOCAL = process.platform === 'win32';
+  const IS_MAC_LOCAL = process.platform === 'darwin';
+
+  const platformSpecific = IS_WIN_LOCAL ? [
     path.join(HOME, 'Desktop', 'Jarvis'),
     path.join(HOME, 'OneDrive', 'Desktop', 'Jarvis'),
     path.join(HOME, 'OneDrive', 'Área de Trabalho', 'Jarvis'),
     path.join(HOME, 'OneDrive', 'Area de Trabalho', 'Jarvis'),
     'C:\\Jarvis',
     'C:\\Program Files\\Jarvis',
-    // 6. Pasta do .exe (alternativa)
+  ] : IS_MAC_LOCAL ? [
+    path.join(HOME, 'Desktop', 'Jarvis'),
+    path.join(HOME, 'Documents', 'Jarvis'),
+    path.join(HOME, 'Documents', 'Desenvolvimento', 'jarvis-claude', 'src'),
+    path.join(HOME, 'Applications', 'Jarvis'),
+    '/Applications/Jarvis',
+  ] : [
+    path.join(HOME, 'Desktop', 'Jarvis'),
+    path.join(HOME, 'jarvis'),
+    '/opt/jarvis',
+  ];
+
+  const candidates = [
+    process.env.JARVIS_DIR,
+    process.env.PORTABLE_EXECUTABLE_DIR,
+    path.dirname(process.execPath),
+    path.resolve(__dirname, '..'),
+    process.cwd(),
+    ...platformSpecific,
     process.env.PORTABLE_EXECUTABLE_FILE ? path.dirname(process.env.PORTABLE_EXECUTABLE_FILE) : null,
   ].filter(Boolean);
 
@@ -213,7 +229,10 @@ function startServer() {
   if (serverProcess) return { success: false, reason: 'Servidor já está rodando' };
 
   try {
-    serverProcess = spawn(findNodeExe(), ['server.js'], {
+    // Bootstrap CJS (start.cjs) filtra warnings de dependências externas.
+    // Fallback para server.js direto se start.cjs não existir (compat antiga).
+    const bootstrap = fs.existsSync(path.join(JARVIS_DIR, 'start.cjs')) ? 'start.cjs' : 'server.js';
+    serverProcess = spawn(findNodeExe(), [bootstrap], {
       cwd: JARVIS_DIR,
       env: { ...process.env, PORT: String(PORT), PATH: getFullPath() },
       stdio: ['ignore', 'pipe', 'pipe'],

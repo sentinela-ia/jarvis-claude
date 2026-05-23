@@ -1,5 +1,6 @@
 node_modules/
 *.log
+.env
 system/JARVIS-MEMORY.md
 system/JARVIS-HISTORY.json
 system/FELIPE-MEMORY.md

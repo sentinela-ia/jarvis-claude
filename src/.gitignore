@@ -1,0 +1,26 @@
+node_modules/
+*.log
+system/JARVIS-MEMORY.md
+system/JARVIS-HISTORY.json
+system/FELIPE-MEMORY.md
+system/FELIPE-HISTORY.json
+system/memory-embeddings.json
+system/last-audio*
+system/workflows/
+Documents and Projects/
+pet/node_modules/
+sensors/
+launcher/node_modules/
+launcher/dist/
+launcher/build/
+.cache/
+*.exe
+*.xlsx
+*.pdb
+jarvis-autostart.vbs
+jarvis-service.bat
+.claude/settings.local.json
+__pycache__/
+*.pyc
+gen-pdf-guide.cjs
+.DS_Store

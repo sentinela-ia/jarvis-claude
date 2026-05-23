@@ -1,0 +1,31 @@
+{
+  "name": "jarvis-pet",
+  "version": "1.0.0",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder",
+    "build:win": "electron-builder --win",
+    "build:mac": "electron-builder --mac"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "com.jarvis.pet",
+    "productName": "JARVIS Pet",
+    "win": {
+      "target": "portable"
+    },
+    "portable": {
+      "artifactName": "JARVIS-Pet.exe"
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.utilities",
+      "artifactName": "JARVIS-Pet.dmg"
+    },
+    "files": ["main.js", "pet.html", "preload.js"]
+  }
+}

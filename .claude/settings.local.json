@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(which pdftoppm; ls /opt/homebrew/bin/pdf* 2>&1)",
+      "Bash(pdfinfo \"/Users/gcpaladino/Documents/Estudos/Jarvis/Material para Aula/ROTEIRO-AULA-JARVIS-v8.1.pdf\")",
+      "Bash(pdftotext -layout \"/Users/gcpaladino/Documents/Estudos/Jarvis/Material para Aula/ROTEIRO-AULA-JARVIS-v8.1.pdf\" /tmp/roteiro.txt)",
+      "Read(//tmp/**)",
+      "Bash(chmod +x \"/Users/gcpaladino/Documents/Estudos/Jarvis/Material para Aula/INSTALAR-JARVIS-mac.command\")",
+      "Bash(bash -n \"/Users/gcpaladino/Documents/Estudos/Jarvis/Material para Aula/INSTALAR-JARVIS-mac.command\")",
+      "Read(//Users/gcpaladino/Documents/Estudos/Jarvis/**)",
+      "Read(//Users/gcpaladino/**)",
+      "Bash(grep -n \"win32\\\\|darwin\\\\|win\\\\$\\\\|process.platform\" pet/main.js)",
+      "Bash(node --check \"/Users/gcpaladino/Documents/Estudos/Jarvis/Material para Aula/jarvis-main/server.js\")",
+      "Bash(python3 -c 'import ast; ast.parse\\(open\\('\\\\''__TRACKED_VAR__'\\\\''\\).read\\(\\)\\); print\\('\\\\''✓ __TRACKED_VAR__'\\\\''\\)')",
+      "Bash(node --check server.js)",
+      "Bash(node --check launcher/main.js)",
+      "Bash(node --check pet/main.js)",
+      "Bash(python3 -c \"from AppKit import NSPasteboard, NSWorkspace, NSScreen; from Quartz import CGWindowListCopyWindowInfo, CGEventTapCreate; print\\('pyobjc OK'\\)\")",
+      "Bash(python3 system/screen-state.py --mode once)",
+      "Bash(python3 -c \"import sys, json; d=json.loads\\(sys.stdin.read\\(\\)\\); print\\(f'fg: {d[\\\\\"fg\\\\\"][\\\\\"proc\\\\\"] if d[\\\\\"fg\\\\\"] else None!r}'\\); print\\(f'windows: {len\\(d[\\\\\"windows\\\\\"]\\)} encontradas'\\); print\\(f'monitors: {len\\(d[\\\\\"monitors\\\\\"]\\)} \\(primary={any\\(m[\\\\\"primary\\\\\"] for m in d[\\\\\"monitors\\\\\"]\\)}\\)'\\); print\\(f'cursor: {d[\\\\\"cursor\\\\\"]}'\\); print\\('SAMPLE first 3 windows:', [{\\\\\"proc\\\\\": w[\\\\\"proc\\\\\"], \\\\\"title\\\\\": w[\\\\\"title\\\\\"][:50]} for w in d[\\\\\"windows\\\\\"][:3]]\\)\")",
+      "Bash(python3 -c \"import sys, json; d=json.loads\\(sys.stdin.read\\(\\)\\); print\\(f'fg: {d[\\\\\"fg\\\\\"][\\\\\"proc\\\\\"] if d[\\\\\"fg\\\\\"] else None}'\\); print\\(f'windows: {len\\(d[\\\\\"windows\\\\\"]\\)}'\\); print\\(f'monitors: {d[\\\\\"monitors\\\\\"]}'\\); print\\(f'cursor: {d[\\\\\"cursor\\\\\"]}'\\)\")",
+      "Bash(pbcopy)",
+      "Bash(python3 system/clipboard-intel.py once)",
+      "Bash(python3 system/ui-automation.py)",
+      "Bash(python3 system/screenshot-cursor.py 400)",
+      "Bash(python3 -c \"import sys, json; d=json.loads\\(sys.stdin.read\\(\\)\\); print\\(f'cursor: \\({d[\\\\\"cursor_x\\\\\"]},{d[\\\\\"cursor_y\\\\\"]}\\) monitor={d[\\\\\"monitor\\\\\"]} crop_size={d[\\\\\"width\\\\\"]}x{d[\\\\\"height\\\\\"]} jpeg_b64_size={len\\(d[\\\\\"data\\\\\"]\\)}b'\\) if 'data' in d else print\\('ERROR:', d\\)\")",
+      "Bash(curl -s -X POST http://localhost:3000/api/exec-fast -H 'Content-Type: application/json' -d '{\"message\":\"abre a calculadora\"}')",
+      "Bash(lsof -ti:3000)",
+      "Bash(xargs kill -9)",
+      "Bash(osascript -e 'tell application \"Calculator\" to quit')",
+      "Bash(node server.js)",
+      "Bash(echo \"PID=$!\")",
+      "Bash(curl -s -m 3 http://localhost:3000/api/health)",
+      "Bash(curl -s -m 5 http://localhost:3000/api/health)",
+      "mcp__Claude_in_Chrome__list_connected_browsers",
+      "Bash(curl -s -m 5 http://localhost:3000/api/obsidian/stats)",
+      "Bash(python3 -m json.tool)",
+      "Bash(curl -s -m 5 http://localhost:3000/api/obsidian/tree)",
+      "Bash(python3 -c ' *)"
+    ]
+  }
+}
